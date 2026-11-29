@@ -236,3 +236,47 @@ def test_a_task_needs_only_its_text_and_an_unanswered_question_lapses(svc):
     svc._dialog["until"] -= 100
     svc._expire_wake_window()
     assert svc._dialog_public() is None
+
+
+# ---------------------------------------------------------------- partial and alternative phrases
+@pytest.fixture()
+def index():
+    return vc.build_directory(PEOPLE, lambda w: True)[1]
+
+
+@pytest.mark.parametrize("said, meaning", [
+    ("open corrections", {"action": "ui", "do": "suggestions"}),
+    ("corrections", {"action": "ui", "do": "suggestions"}),
+    ("how many left", {"action": "ask", "what": "left"}),
+    ("many patients left", {"action": "ask", "what": "left"}),
+    ("how many patients remain", {"action": "ask", "what": "left"}),
+    ("show who all is waiting", {"action": "ask", "what": "waiting"}),
+    ("show who is waiting", {"action": "ask", "what": "waiting"}),
+    ("whats next appointment", {"action": "ask", "what": "next"}),
+    ("next appointment please", {"action": "ask", "what": "next"}),
+    ("open the soap", {"action": "ui", "do": "tab", "tab": "note"}),
+    ("hey asha open corrections", {"action": "ui", "do": "suggestions"}),
+    ("open  [unk] corrections", {"action": "ui", "do": "suggestions"}),
+])
+def test_partial_and_alternative_wording_means_the_same_command(index, said, meaning):
+    assert vc.lookup(index, said) == meaning
+
+
+@pytest.mark.parametrize("said", ["next", "notes", "show", "open", "what is the next", "apply all", "banana", "show history of nobody", "show summary of zed"])
+def test_unclear_or_risky_speech_does_nothing(index, said):
+    assert vc.lookup(index, said) is None
+
+
+def test_confirm_and_cancel_still_need_the_exact_word(index):
+    assert vc.lookup(index, "confirm") == {"action": "ui", "do": "confirm"}
+    assert vc.lookup(index, "please confirm it") is None and vc.lookup(index, "cancel everything") is None
+
+
+def test_aliases_join_the_phrase_list_only_when_the_model_knows_the_words():
+    known = lambda w: w in ("open", "corrections")          # noqa: E731
+    grammar = set(json.loads(vc.build_directory(PEOPLE, known)[0]))
+    assert "open corrections" in grammar and "show who all is waiting" not in grammar
+
+
+def test_a_name_is_never_guessed(index):
+    assert vc.lookup(index, "show summary of raman") == {"action": "patient", "view": "summary", "patients": ["a"]}
