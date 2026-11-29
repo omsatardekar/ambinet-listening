@@ -17,7 +17,6 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 from .pipeline import run_pipeline
 from .progress import ProgressManager
-from .speaker_gate import SpeakerGate
 from .wakeword import WakeWordService
 
 
@@ -76,18 +75,46 @@ progress_manager = ProgressManager()
 # hosted model (EXTRACTION_ENDPOINT_URL/KEY) and saves the JSON to AZURE_STORAGE_EXTRACTION_CONTAINER. Does not use the pipeline executor or wake-word code.
 from clinical_extraction.api import register_extraction_routes  # noqa: E402
 
-register_extraction_routes(app, run_result=progress_manager.result)
+extraction_service = register_extraction_routes(app, run_result=progress_manager.result)
 
 # Module 4 (SOAP note): separate router under /api/soap. Reads the saved extraction from the extraction container, has the SOAP agent write the note and
 # saves it to AZURE_STORAGE_SOAP_CONTAINER. Does not touch the pipeline, wake-word or extraction code.
 from soap_generation.api import register_soap_routes  # noqa: E402
 
-register_soap_routes(app, run_result=progress_manager.result)
+soap_service = register_soap_routes(app, run_result=progress_manager.result)
+
+# Web app: sign-in and roles (users live in Azure SQL, or a local SQLite file for development).
+from .webapp import auth as webapp_auth  # noqa: E402
+from .webapp.db import get_engine as _webapp_engine, init_db as _webapp_init_db  # noqa: E402
+from sqlalchemy.orm import Session as _DbSession  # noqa: E402
+
+app.include_router(webapp_auth.router)
+from .webapp import admin as webapp_admin  # noqa: E402
+
+app.include_router(webapp_admin.router)
+from .webapp import frontdesk as webapp_frontdesk  # noqa: E402
+
+app.include_router(webapp_frontdesk.router)
+from .webapp import doctor as webapp_doctor, runtime as webapp_runtime  # noqa: E402
+
+app.include_router(webapp_doctor.router)
+from .webapp import doctor_extra as webapp_doctor_extra  # noqa: E402
+
+app.include_router(webapp_doctor_extra.router)
+from .webapp import admin_ops as webapp_admin_ops, admin_audit as webapp_admin_audit  # noqa: E402
+app.include_router(webapp_admin_ops.router)
+app.include_router(webapp_admin_audit.router)
+from .webapp import frontdesk_ops as webapp_frontdesk_ops  # noqa: E402
+app.include_router(webapp_frontdesk_ops.router)
+from .webapp.gate import PipelineLoginGate  # noqa: E402
+
+app.add_middleware(PipelineLoginGate)   # off unless PIPELINE_REQUIRES_LOGIN=1
 pipeline_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="clinical-pipeline")
-# Speaker gate: once a voice is enrolled, only that voice can trigger "Hey Asha" commands. Biometric data stays in speaker_data/ (git-ignored).
-speaker_gate = SpeakerGate(PROJECT_ROOT / "speaker_data")
-voice_service = WakeWordService(LOCAL_RECORDINGS_DIR, speaker_gate)
+voice_service = WakeWordService(LOCAL_RECORDINGS_DIR)
 wake_clients: set[WebSocket] = set()
+# The web app reads the pipeline's run tracker, the recorder and the two model services through this (it never changes them).
+webapp_runtime.progress, webapp_runtime.voice = progress_manager, voice_service
+webapp_runtime.extraction, webapp_runtime.soap = extraction_service, soap_service
 
 
 async def _broadcast_wake_state(message: dict[str, Any]) -> None:
@@ -104,6 +131,14 @@ async def _broadcast_wake_state(message: dict[str, Any]) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    try:
+        _webapp_init_db()
+        with _DbSession(_webapp_engine()) as _db:
+            webapp_auth.ensure_bootstrap_admin(_db)
+            from .webapp.permissions import ensure_staff_codes as _ensure_staff_codes
+            _ensure_staff_codes(_db)
+    except Exception:
+        logger.exception("Web app database is not available: sign-in will not work until it is fixed")
     loop = asyncio.get_running_loop()
 
     def schedule_state(message: dict[str, Any]) -> None:
@@ -124,8 +159,6 @@ async def lifespan(_: FastAPI):
                     "level": state["level"],
                     "elapsed": state["elapsed"],
                     "audio_connected": state["audio_connected"],
-                    "enroll_progress": speaker_gate.enroll_progress(),
-                    "enrolling": speaker_gate.enrolling,
                 }
             )
 
@@ -209,6 +242,40 @@ def wake_stop_recording() -> dict[str, Any]:
     return voice_service.snapshot()
 
 
+@app.post("/api/wake/clarify")
+def wake_clarify(choice: dict[str, Any]) -> dict[str, Any]:
+    """The doctor tapped one of the patients offered after "which patient?"."""
+    patient_id = choice.get("patient_id")
+    if not isinstance(patient_id, str):
+        raise HTTPException(status_code=422, detail="Choose a patient.")
+    voice_service.choose_option(patient_id)
+    return voice_service.snapshot()
+
+
+@app.post("/api/wake/dialog/answer")
+def wake_dialog_answer(body: dict[str, Any]) -> dict[str, Any]:
+    """An answer to a spoken question ("which specialty?") given by tapping or typing instead."""
+    text = body.get("text")
+    if not isinstance(text, str) or len(text) > 400:
+        raise HTTPException(status_code=422, detail="Give a short text.")
+    voice_service.dialog_answer(text)
+    return voice_service.snapshot()
+
+
+@app.post("/api/wake/dialog/cancel")
+def wake_dialog_cancel() -> dict[str, Any]:
+    voice_service.dialog_cancel()
+    return voice_service.snapshot()
+
+
+@app.post("/api/wake/context")
+def wake_context(body: dict[str, Any]) -> dict[str, bool]:
+    """Which patient is open on screen, so "create a referral" needs no name."""
+    patient_id = body.get("patient_id")
+    voice_service.set_context(patient_id if isinstance(patient_id, str) and len(patient_id) <= 40 else None)
+    return {"ok": True}
+
+
 @app.get("/api/wake/recordings/{session_id}/audio")
 def local_recording_audio(session_id: str) -> FileResponse:
     path = voice_service.audio_path(session_id)
@@ -217,45 +284,12 @@ def local_recording_audio(session_id: str) -> FileResponse:
     return FileResponse(path, media_type="audio/wav")
 
 
-@app.get("/api/speaker/status")
-def speaker_status() -> dict[str, Any]:
-    return speaker_gate.status()
-
-
-@app.post("/api/speaker/enroll/start")
-def speaker_enroll_start() -> dict[str, Any]:
-    try:
-        speaker_gate.begin_enrollment()
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return speaker_gate.status()
-
-
-@app.post("/api/speaker/enroll/cancel")
-def speaker_enroll_cancel() -> dict[str, Any]:
-    speaker_gate.cancel_enrollment()
-    return speaker_gate.status()
-
-
-@app.post("/api/speaker/settings")
-def speaker_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    enabled = settings.get("enabled")
-    threshold = settings.get("threshold")
-    if enabled is not None and not isinstance(enabled, bool):
-        raise HTTPException(status_code=422, detail="'enabled' must be true or false.")
-    if threshold is not None and (isinstance(threshold, bool) or not isinstance(threshold, (int, float))):
-        raise HTTPException(status_code=422, detail="'threshold' must be a number.")
-    try:
-        speaker_gate.configure(enabled=enabled, threshold=None if threshold is None else float(threshold))
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return speaker_gate.status()
-
-
-@app.delete("/api/speaker/voiceprint")
-def speaker_delete_voiceprint() -> dict[str, Any]:
-    speaker_gate.delete_voiceprint()
-    return speaker_gate.status()
+@app.delete("/api/wake/recordings/{session_id}")
+def delete_local_recording(session_id: str) -> dict[str, bool]:
+    """The doctor threw away a microphone recording made on this computer."""
+    if not voice_service.delete_recording(session_id):
+        raise HTTPException(status_code=404, detail="That recording was not found, or it is still being recorded.")
+    return {"ok": True}
 
 
 @app.websocket("/api/wake/ws")

@@ -1,0 +1,238 @@
+"""Spoken commands after "Hey Asha": phrase list, name and number matching, and asking which patient when a name fits several."""
+from __future__ import annotations
+
+import json
+import time
+
+import pytest
+
+from backend.app import voice_commands as vc
+from backend.app.wakeword import Token, WakeWordService
+
+PEOPLE = [
+    {"id": "a", "name": "Priya Raman", "first": "Priya", "last": "Raman", "mrn": "PAT-100003", "detail": "34 F"},
+    {"id": "b", "name": "Priya Nair", "first": "Priya", "last": "Nair", "mrn": "PAT-100004", "detail": "51 F"},
+    {"id": "c", "name": "Tom Okafor", "first": "Tom", "last": "Okafor", "mrn": "PAT-100009", "detail": "60 M"},
+]
+KNOWN = {"priya", "raman", "nair", "tom", "okafor"}
+
+
+def tokens(text: str, start: int = 0) -> list[Token]:
+    out, at = [], start
+    for w in text.split():
+        out.append(Token(w, at, at + 3000))
+        at += 4000
+    return out
+
+
+@pytest.fixture()
+def svc(tmp_path, monkeypatch):
+    s = WakeWordService(tmp_path)
+    monkeypatch.setattr(s, "_has_word", lambda w: w in KNOWN or w in vc.DIGITS or w in vc.ORDINALS or w in ("number", "the", "one", "never", "mind", "cancel") or any(w in k.split() for k in vc.SPECIALTIES))
+    s.set_directory(PEOPLE)
+    s.events = []
+    s.add_listener(lambda st: s.events.append(st))
+    return s
+
+
+def say(s, text):
+    s._handle_tokens(tokens(text))
+
+
+def wake(s):
+    say(s, "hey asha")
+
+
+def test_grammar_has_commands_names_and_numbers(svc):
+    g = set(json.loads(svc._command_grammar))
+    assert {"show appointments", "show summary of priya raman", "show history of raman", "start recording"} <= g
+    assert "open patient one zero zero zero zero three" in g
+    assert "show summary of patient zero zero three" in g          # the last three digits, when they are unique
+    assert not any("okafor" in p and "priya" in p for p in g)
+
+
+def test_unknown_names_are_left_out_so_nothing_is_guessed(tmp_path):
+    s = WakeWordService(tmp_path)
+    s._has_word = lambda w: w in ("raman", "show", "summary", "of", "open") or w in vc.DIGITS or w == "patient"
+    s.set_directory(PEOPLE)
+    g = set(json.loads(s._command_grammar))
+    assert "show summary of raman" in g and "show summary of okafor" not in g
+    assert "show summary of patient one zero zero zero one" not in g
+
+
+def test_a_command_needs_hey_asha_first(svc):
+    say(svc, "show appointments")
+    assert svc._last_intent is None
+    wake(svc)
+    say(svc, "show appointments")
+    assert svc._last_intent["action"] == "go" and svc._last_intent["target"] == "appointments"
+
+
+def test_command_in_one_breath(svc):
+    say(svc, "hey asha show my patients")
+    assert svc._last_intent["target"] == "patients"
+
+
+def test_a_unique_name_opens_that_patient(svc):
+    wake(svc)
+    say(svc, "show summary of raman")
+    i = svc._last_intent
+    assert (i["action"], i["view"], i["patient_id"], i["label"]) == ("patient", "summary", "a", "Priya Raman")
+
+
+def test_patient_number_by_digits(svc):
+    wake(svc)
+    say(svc, "show history of patient one zero zero zero zero nine")
+    assert svc._last_intent["patient_id"] == "c" and svc._last_intent["view"] == "history"
+
+
+def test_shared_first_name_asks_which_patient_and_the_answer_picks_one(svc):
+    wake(svc)
+    say(svc, "show summary of priya")
+    assert svc._last_intent is None and [o["name"] for o in svc._clarify_public()["options"]] == ["Priya Raman", "Priya Nair"]
+    assert "nair" in json.loads(svc._grammar_now()) and "show appointments" not in json.loads(svc._grammar_now())     # only answers now
+    say(svc, "nair")                                                        # no "Hey Asha" needed for the answer
+    assert svc._last_intent["patient_id"] == "b" and svc._clarify_public() is None
+    assert "show appointments" in json.loads(svc._command_grammar) and svc._clarify_grammar is None      # normal commands are back
+
+
+def test_answer_by_position_and_cancel(svc):
+    wake(svc)
+    say(svc, "open priya")
+    say(svc, "the second one")
+    assert svc._last_intent["patient_id"] == "b"
+    wake(svc)
+    say(svc, "open priya")
+    say(svc, "cancel")
+    assert svc._last_intent["target"] == "stay" and svc._clarify_public() is None
+
+
+def test_tapping_an_option_works_too(svc):
+    wake(svc)
+    say(svc, "show history of priya")
+    svc.choose_option("a")
+    assert svc._last_intent["patient_id"] == "a" and svc._last_intent["view"] == "history"
+
+
+def test_unanswered_question_lapses(svc):
+    wake(svc)
+    say(svc, "open priya")
+    svc._clarify["until"] = time.monotonic() - 1
+    svc._expire_wake_window()
+    assert svc._clarify_public() is None and svc._clarify_grammar is None
+
+
+def test_commands_are_ignored_while_recording(svc):
+    svc._writer = object()
+    svc._state = "recording"
+    say(svc, "hey asha show appointments")
+    assert svc._last_intent is None
+
+
+def test_the_old_start_and_stop_commands_still_work(svc, monkeypatch):
+    started = []
+    monkeypatch.setattr(svc, "start_recording", lambda source, trim_from_frame=None: started.append(source) or True)
+    say(svc, "hey asha start recording")
+    assert started == ["voice"]
+
+
+def test_asha_near_neighbours_are_accepted(svc):
+    say(svc, "hey asia")
+    assert svc._state == "awake"
+
+
+def test_a_quietly_decoded_hey_asha_still_wakes_the_assistant(svc):
+    svc._handle_tokens([Token("hey", 0, 3000, 0.84), Token("asha", 4000, 7000, 0.43)])
+    assert svc._state == "awake"
+    svc._state = "listening"
+    svc._handle_tokens([Token("hey", 0, 3000, 0.84), Token("asha", 4000, 7000, 0.1)])      # far too unsure: ignored
+    assert svc._state == "listening"
+
+
+def test_the_wake_word_is_always_decoded_from_the_small_list(svc):
+    from backend.app.wakeword import GRAMMAR
+    assert svc._grammar_now() == GRAMMAR                       # asleep: only the wake word and start / stop recording
+    wake(svc)
+    assert svc._grammar_now() == svc._command_grammar          # awake: the commands and the doctor's patients
+    assert "show appointments" not in json.loads(GRAMMAR)
+
+
+# ------------------------------------------------------------------ more commands, answers and the referral / task dialogue
+def test_new_page_visit_and_question_commands_are_in_the_vocabulary(svc):
+    g = set(json.loads(svc._command_grammar))
+    assert {"show referrals", "show tasks", "show history", "show analytics", "show active encounter", "show pending notes", "show transcript", "show summary", "show soap note",
+            "open suggested corrections", "apply suggestion one", "skip suggestion two", "apply all corrections", "who is waiting", "how many patients are left", "read my queue",
+            "what is the next appointment", "create a referral", "add a task", "create a referral for raman", "add a task for raman"} <= g
+    wake(svc)
+    say(svc, "show referrals")
+    assert svc._last_intent["target"] == "referrals"
+    wake(svc)
+    say(svc, "apply suggestion two")
+    assert svc._last_intent == {**svc._last_intent, "action": "ui", "do": "apply", "n": 2}
+    wake(svc)
+    say(svc, "read my queue")
+    assert svc._last_intent["action"] == "ask" and svc._last_intent["what"] == "queue"
+
+
+def run_referral(svc):
+    wake(svc)
+    say(svc, "create a referral for raman")
+    d = svc._dialog_public()
+    assert d["step"] == "specialty" and d["patient"] == "Priya Raman" and "Cardiology" in d["options"]
+    return d
+
+
+def test_referral_is_built_one_question_at_a_time(svc):
+    run_referral(svc)
+    assert "cardiology" in json.loads(svc._grammar_now()) and "show appointments" not in json.loads(svc._grammar_now())
+    say(svc, "cardiology")
+    assert svc._dialog_public()["step"] == "urgency" and svc._dialog_public()["data"] == {"specialty": "Cardiology"}
+    say(svc, "urgent")
+    d = svc._dialog_public()
+    assert d["step"] == "reason" and svc._grammar_now() is None                 # the reason is free speech
+    say(svc, "chest pain on exertion for two weeks")
+    assert svc._last_intent is None or svc._last_intent.get("action") != "referral_draft"      # not finished until the doctor pauses
+    svc._dialog["last_speech"] -= 5
+    svc._expire_wake_window()
+    i = svc._last_intent
+    assert (i["action"], i["patient_id"], i["specialty"], i["urgency"], i["reason"]) == ("referral_draft", "a", "Cardiology", "urgent", "Chest pain on exertion for two weeks")
+    assert svc._dialog_public() is None
+
+
+def test_referral_uses_the_open_patient_and_asks_for_one_when_there_is_none(svc):
+    wake(svc)
+    say(svc, "create a referral")
+    assert svc._last_intent["action"] == "say" and svc._dialog_public() is None
+    svc.set_context("c")
+    wake(svc)
+    say(svc, "create a referral")
+    assert svc._dialog_public()["patient"] == "Tom Okafor"
+
+
+def test_answers_can_be_tapped_or_typed_and_the_dialogue_can_be_cancelled(svc):
+    run_referral(svc)
+    svc.dialog_answer("Cardiology")
+    svc.dialog_answer("Routine")
+    assert svc._dialog_public()["step"] == "reason"
+    svc.dialog_answer("Follow-up of the murmur")
+    assert svc._last_intent["reason"] == "Follow-up of the murmur" and svc._last_intent["urgency"] == "routine"
+    run_referral(svc)
+    say(svc, "cancel")
+    assert svc._dialog_public() is None and svc._last_intent["action"] == "say"
+
+
+def test_a_task_needs_only_its_text_and_an_unanswered_question_lapses(svc):
+    wake(svc)
+    say(svc, "add a task for raman")
+    d = svc._dialog_public()
+    assert d["kind"] == "task" and d["step"] == "title" and d["patient"] == "Priya Raman"
+    say(svc, "call her back about the blood test")
+    svc._dialog["last_speech"] -= 5
+    svc._expire_wake_window()
+    assert svc._last_intent["action"] == "task_draft" and svc._last_intent["title"] == "Call her back about the blood test" and svc._last_intent["patient_id"] == "a"
+    wake(svc)
+    say(svc, "add a task")
+    assert svc._dialog_public()["patient"] is None
+    svc._dialog["until"] -= 100
+    svc._expire_wake_window()
+    assert svc._dialog_public() is None

@@ -9,7 +9,8 @@ import type { SoapJob, SoapResult } from "./soap/types";
  * note out as a clinical document. Nothing about how the note is written is shown; it is a draft for clinician review.
  */
 
-type Props = { runId: string | null; encounterId?: string };
+/** The web app also passes: autoStart (begin by itself), jobId (show a job that already exists) and onDone (called once the note is ready). */
+type Props = { runId: string | null; encounterId?: string; autoStart?: boolean; jobId?: string | null; onDone?: (jobId: string) => void };
 
 const TERMINAL = ["completed", "completed_with_warnings", "failed"];
 const STEPS = [
@@ -61,13 +62,16 @@ function Progress({ job, elapsed }: { job: SoapJob; elapsed: number }) {
   );
 }
 
-export default function SoapPanel({ runId, encounterId }: Props) {
+export default function SoapPanel({ runId, encounterId, autoStart, jobId: existingJobId, onDone }: Props) {
   const [job, setJob] = useState<SoapJob | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SoapResult | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const source = useRef<EventSource | null>(null);
   const timer = useRef<number | null>(null);
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  const began = useRef(false);
 
   const stop = useCallback(() => { source.current?.close(); source.current = null; if (timer.current) { window.clearInterval(timer.current); timer.current = null; } }, []);
 
@@ -75,6 +79,7 @@ export default function SoapPanel({ runId, encounterId }: Props) {
     const r = await fetch(`/api/soap/${jobId}/result`);
     if (!r.ok) { setError("The SOAP note is not available yet. Please try again."); return; }
     setResult(await r.json());
+    doneRef.current?.(jobId);
   }, []);
 
   const follow = useCallback((jobId: string) => {
@@ -111,6 +116,12 @@ export default function SoapPanel({ runId, encounterId }: Props) {
     if (!r.ok) { setError(friendlyError(undefined, typeof j.detail === "string" ? j.detail : undefined)); return; }
     follow(j.job_id);
   };
+
+  useEffect(() => {
+    if (began.current) return;
+    if (existingJobId) { began.current = true; follow(existingJobId); }
+    else if (autoStart && (runId || encounterId)) { began.current = true; void start(); }
+  }, [autoStart, existingJobId, runId, encounterId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const running = !!job && !TERMINAL.includes(job.status);
   const failed = job?.status === "failed";

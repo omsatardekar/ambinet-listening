@@ -14,29 +14,27 @@ import "./VoiceAssistant.css";
 
 export type VoiceStatus = { good: boolean; label: string };
 
-type Recording = {
+/** A spoken command the assistant understood, besides start / stop recording. The page decides what to do with it. */
+export type VoiceIntent =
+  | { seq: number; action: "go"; target: "appointments" | "today" | "patients" | "notes" | "back" | "stay" | "referrals" | "tasks" | "history" | "analytics" | "active"; heard?: string }
+  | { seq: number; action: "ui"; do: "tab" | "suggestions" | "apply" | "skip" | "apply_all" | "confirm" | "cancel"; tab?: "note" | "summary" | "transcript"; n?: number; heard?: string }
+  | { seq: number; action: "ask"; what: "waiting" | "left" | "queue" | "next"; heard?: string }
+  | { seq: number; action: "say"; text: string; heard?: string }
+  | { seq: number; action: "referral_draft"; patient_id: string; label: string; specialty: string | null; urgency: "routine" | "urgent"; reason: string; heard?: string }
+  | { seq: number; action: "task_draft"; title: string; patient_id: string | null; label: string | null; heard?: string }
+  | { seq: number; action: "next_patient"; heard?: string }
+  | { seq: number; action: "queue"; position: number; heard?: string }
+  | { seq: number; action: "patient"; view: "summary" | "history" | "chart" | "start_visit"; patient_id: string; label: string; heard?: string };
+/** "Which patient?" when a spoken name fits more than one. The doctor answers by voice or taps one. */
+/** A referral or task being created by voice, one question at a time. */
+export type VoiceDialog = { kind: "referral" | "task"; step: "specialty" | "urgency" | "reason" | "title"; prompt: string; patient: string | null; data: { specialty?: string; urgency?: string }; options: string[]; heard: string; left: number };
+export type VoiceClarify = { view: string; left: number; options: { id: string; name: string; detail: string }[] };
+
+export type Recording = {
   session_id: string;
   started_at: string | null;
   duration_s: number;
   audio_url: string;
-};
-
-type SpeakerStatus = {
-  available: boolean;
-  loading: boolean;
-  error: string | null;
-  enrolled: boolean;
-  enabled: boolean;
-  active: boolean;
-  threshold: number;
-  enrolling: boolean;
-  enroll_status: "idle" | "capturing" | "processing" | "done" | "failed";
-  enroll_message: string | null;
-  enroll_progress: number;
-  enroll_target_seconds: number;
-  last_score: number | null;
-  last_ok: boolean | null;
-  last_age: number | null;
 };
 
 type VoiceState = {
@@ -52,8 +50,9 @@ type VoiceState = {
   last_command: "wake" | "start" | "stop" | null;
   heard?: string;
   heard_age?: number | null;
-  speaker?: SpeakerStatus | null;
-  speaker_rejected_age?: number | null;
+  intent?: VoiceIntent | null;
+  clarify?: VoiceClarify | null;
+  dialog?: VoiceDialog | null;
   recordings: Recording[];
   error: string | null;
 };
@@ -63,13 +62,33 @@ type MeterUpdate = {
   level: number;
   elapsed: number;
   audio_connected: boolean;
-  enroll_progress?: number;
-  enrolling?: boolean;
 };
 
 type MicStatus = "requesting" | "ready" | "denied" | "unsupported" | "error";
 
 type Mode = "offline" | "loading" | "unavailable" | "mic" | "waiting" | "idle" | "awake" | "recording";
+
+/** While Asha talks, the microphone is muted so she never hears herself. */
+let speaking = false;
+let preferred: SpeechSynthesisVoice | null = null;
+function pickVoice(): SpeechSynthesisVoice | null {
+  if (preferred) return preferred;
+  const voices = window.speechSynthesis.getVoices().filter((v) => v.lang.toLowerCase().startsWith("en"));
+  preferred = voices.find((v) => /en-in/i.test(v.lang) && /female|heera|neerja|aria|zira|natural/i.test(v.name)) ?? voices.find((v) => /natural|aria|jenny|zira|heera|neerja|samantha|female/i.test(v.name)) ?? voices.find((v) => /en-in/i.test(v.lang)) ?? voices[0] ?? null;
+  return preferred;
+}
+/** Asha answers out loud, like a conversation. Short sentences only. */
+export function speak(text: string): void {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  window.speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  const v = pickVoice();
+  if (v) u.voice = v;
+  u.rate = 1.02;
+  u.onstart = () => { speaking = true; };
+  u.onend = u.onerror = () => { window.setTimeout(() => { speaking = false; }, 350); };
+  window.speechSynthesis.speak(u);
+}
 
 const SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 512;
@@ -182,9 +201,15 @@ function VoiceWave({ level, active }: { level: number; active: boolean }) {
 function VoiceAssistant({
   backendOnline,
   onStatusChange,
+  onClipSaved,
+  onIntent,
 }: {
   backendOnline: boolean;
   onStatusChange: (status: VoiceStatus) => void;
+  /** Called once each time a recording has just been saved (the web app uses it to attach the clip to the open visit). */
+  onClipSaved?: (clip: Recording) => void;
+  /** Called once for each spoken command besides start / stop recording ("show appointments", "show summary of …"). */
+  onIntent?: (intent: VoiceIntent) => void;
 }) {
   const [voice, setVoice] = useState<VoiceState>(INITIAL);
   const [mic, setMic] = useState<MicStatus>("requesting");
@@ -193,11 +218,12 @@ function VoiceAssistant({
   const [awakeSince, setAwakeSince] = useState<number | null>(null);
   const [savedClip, setSavedClip] = useState<Recording | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [lockOpen, setLockOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const wasRecording = useRef(false);
+  const lastIntent = useRef<number | null>(null);
+  const spokenFor = useRef<string | null>(null);
 
   // Ticker for countdowns and the recording clock
   useEffect(() => {
@@ -206,6 +232,12 @@ function VoiceAssistant({
   }, []);
 
   // ── State stream: initial snapshot, then live WebSocket updates ──
+  // The first state after connecting only tells us which command was heard last; it is never acted on again.
+  const accept = (state: VoiceState) => {
+    if (lastIntent.current === null) lastIntent.current = state.intent?.seq ?? 0;
+    setVoice(state);
+  };
+
   useEffect(() => {
     let active = true;
     let reconnect = 0;
@@ -216,7 +248,7 @@ function VoiceAssistant({
         const response = await fetch("/api/wake/state");
         if (!response.ok) throw new Error("unavailable");
         const state = (await response.json()) as VoiceState;
-        if (active) setVoice(state);
+        if (active) accept(state);
       } catch {
         if (active) setVoice((current) => ({ ...current, available: false }));
       }
@@ -235,13 +267,9 @@ function VoiceAssistant({
             ...current,
             level: update.level,
             audio_connected: update.audio_connected,
-            speaker:
-              current.speaker && update.enrolling
-                ? { ...current.speaker, enrolling: true, enroll_progress: update.enroll_progress ?? 0 }
-                : current.speaker,
           }));
         } else {
-          setVoice(update);
+          accept(update);
         }
       };
       connection.onclose = () => {
@@ -303,7 +331,7 @@ function VoiceAssistant({
         let outgoing = new Int16Array(0);
 
         processor.onaudioprocess = (event) => {
-          const input = event.inputBuffer.getChannelData(0);
+          const input = speaking ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
           const merged = new Float32Array(pending.length + input.length);
           merged.set(pending);
           merged.set(input, pending.length);
@@ -371,9 +399,54 @@ function VoiceAssistant({
   useEffect(() => {
     const recording = voice.state === "recording";
     if (recording) setSavedClip(null);
-    if (wasRecording.current && !recording && voice.recordings[0]) setSavedClip(voice.recordings[0]);
+    if (wasRecording.current && !recording && voice.recordings[0]) {
+      setSavedClip(voice.recordings[0]);
+      onClipSaved?.(voice.recordings[0]);
+    }
     wasRecording.current = recording;
-  }, [voice.state, voice.recordings]);
+  }, [voice.state, voice.recordings]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // A new spoken command: hand it to the page (the first state after connecting is only remembered, never replayed).
+  useEffect(() => {
+    if (lastIntent.current === null || !voice.intent) return;
+    if (voice.intent.seq !== lastIntent.current) { lastIntent.current = voice.intent.seq; onIntent?.(voice.intent); }
+  }, [voice.intent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // "Which patient?": ask it out loud once, the answer is given by voice or by tapping an option.
+  useEffect(() => {
+    const key = voice.clarify ? voice.clarify.options.map((o) => o.id).join(",") : null;
+    if (key === spokenFor.current) return;
+    spokenFor.current = key;
+    if (!voice.clarify || !("speechSynthesis" in window)) return;
+    const names = voice.clarify.options.map((o) => o.name);
+    speak(`Which patient? ${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}?`);
+  }, [voice.clarify]);
+
+  // each new question of a referral or task is asked out loud
+  const askedStep = useRef<string | null>(null);
+  const [typed, setTyped] = useState("");
+  useEffect(() => {
+    const key = voice.dialog ? `${voice.dialog.kind}:${voice.dialog.step}` : null;
+    if (key === askedStep.current) return;
+    askedStep.current = key;
+    setTyped("");
+    if (voice.dialog) speak(voice.dialog.prompt);
+  }, [voice.dialog]);
+  const answerDialog = (text: string) => { if (text.trim()) void fetch("/api/wake/dialog/answer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) }); };
+  const cancelDialog = () => { void fetch("/api/wake/dialog/cancel", { method: "POST" }); };
+
+  const chooseOption = (id: string) => { void fetch("/api/wake/clarify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ patient_id: id }) }); };
+
+  // "Hey Asha": answer out loud, unless a command was already spoken in the same breath.
+  const greeted = useRef(false);
+  useEffect(() => {
+    if (voice.state !== "awake") { greeted.current = false; return; }
+    if (greeted.current) return;
+    greeted.current = true;
+    const seq = voice.intent?.seq ?? 0;
+    const t = window.setTimeout(() => { if (greeted.current && (voice.intent?.seq ?? 0) === seq) speak("Yes, how can I help?"); }, 650);
+    return () => window.clearTimeout(t);
+  }, [voice.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Derived state ──
   const audioFlowing = voice.audio_connected;
@@ -404,13 +477,11 @@ function VoiceAssistant({
       awake: "Listening for command",
       recording: "Recording",
     };
-    const recentHeard = voice.heard && (voice.heard_age ?? 99) < 6;
-    const suffix = recentHeard && mode !== "offline" ? ` · “${voice.heard!.slice(0, 40)}”` : "";
     onStatusChange({
       good: mode === "idle" || mode === "awake" || mode === "recording",
-      label: labels[mode] + suffix,
+      label: labels[mode],
     });
-  }, [mode, mic, onStatusChange, voice.heard, voice.heard_age]);
+  }, [mode, mic, onStatusChange]);
 
   const countdown = awakeSince ? Math.max(0, COMMAND_WINDOW_SECONDS - (now - awakeSince) / 1000) : 0;
   const recordingSeconds = voice.current?.started_at
@@ -442,57 +513,6 @@ function VoiceAssistant({
 
   const dismissSaved = () => setSavedClip(null);
 
-  // The speaker status (model loading, enrolment) is only pushed with wake-word updates, so while the voice-lock panel is open ask for it directly.
-  useEffect(() => {
-    if (!lockOpen) return;
-    let active = true;
-    const refresh = async () => {
-      try {
-        const response = await fetch("/api/speaker/status");
-        if (!response.ok) return;
-        const body = (await response.json()) as SpeakerStatus;
-        if (active) setVoice((current) => ({ ...current, speaker: body }));
-      } catch {
-        /* the next tick tries again */
-      }
-    };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 1500);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [lockOpen]);
-
-  const speaker = voice.speaker ?? null;
-  const callSpeaker = async (path: string, init: RequestInit) => {
-    setBusy(true);
-    setActionError(null);
-    try {
-      const response = await fetch(`/api/speaker/${path}`, init);
-      const body = (await response.json().catch(() => null)) as (SpeakerStatus & { detail?: string }) | null;
-      if (!response.ok) throw new Error(body?.detail ?? "The speaker service did not respond.");
-      if (body) setVoice((current) => ({ ...current, speaker: body }));
-    } catch (error) {
-      setActionError(error instanceof Error ? error.message : "The speaker service did not respond.");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const post = (body: unknown): RequestInit => ({
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const lockLabel = !speaker
-    ? "Voice lock"
-    : speaker.active
-      ? "Voice lock: on"
-      : speaker.enrolled
-        ? "Voice lock: off"
-        : "Set up voice lock";
-  const rejectedRecently = (voice.speaker_rejected_age ?? 99) < 6;
-
   return (
     <>
       {showOverlay && (
@@ -520,7 +540,7 @@ function VoiceAssistant({
                   ? voice.stop_armed
                     ? 'Asha is listening — say "stop recording".'
                     : 'Say "Hey Asha, stop recording" to save.'
-                  : `Say "Start recording" — I'm listening for ${Math.ceil(countdown)}s.`}
+                  : `Say “start recording”, or a command like “show appointments”. Listening for ${Math.ceil(countdown)}s.`}
               </p>
               {mode === "awake" && (
                 <div className="va-countdown" aria-hidden="true">
@@ -568,143 +588,42 @@ function VoiceAssistant({
         </div>
       )}
 
-      {rejectedRecently && (speaker?.active ?? false) && (
-        <div className="va-unauthorized" role="alert">
-          <strong>Unauthorized voice</strong>
-          <span>Access denied. Only the enrolled doctor can use “Hey Asha”.</span>
+      {voice.dialog && (
+        <div className="va-stage">
+          <section className="va-overlay va-awake" aria-live="assertive" aria-label={voice.dialog.kind === "referral" ? "New referral" : "New task"}>
+            <div className="va-head"><span className="va-dot" /><span className="va-kicker">{voice.dialog.kind === "referral" ? "New referral" : "New task"}{voice.dialog.patient ? ` · ${voice.dialog.patient}` : ""}</span></div>
+            {voice.dialog.kind === "referral" && (voice.dialog.data.specialty || voice.dialog.data.urgency) && (
+              <p className="va-sub">{[voice.dialog.data.specialty, voice.dialog.data.urgency].filter(Boolean).join(" · ")}</p>
+            )}
+            <p className="va-title">{voice.dialog.prompt}</p>
+            {voice.dialog.options.length > 0 ? (
+              <ul className="va-chips">{voice.dialog.options.map((o) => <li key={o}><button type="button" className="va-btn va-btn-ghost" onClick={() => answerDialog(o)}>{o}</button></li>)}</ul>
+            ) : (
+              <>
+                {voice.dialog.heard && <p className="va-sub">Heard: “{voice.dialog.heard}”. Pause when you are done.</p>}
+                <form onSubmit={(e) => { e.preventDefault(); answerDialog(typed); }} className="va-form">
+                  <input className="va-input" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="Or type it here and press Enter" aria-label="Type the answer" />
+                </form>
+              </>
+            )}
+            <div className="va-footer"><span className="va-heard va-heard-old">Say it, tap it{voice.dialog.options.length === 0 ? ", or type it" : ""}</span><button type="button" className="va-btn va-btn-ghost" onClick={cancelDialog}>Cancel</button></div>
+          </section>
         </div>
       )}
 
-      {speaker && !lockOpen && (
-        <button
-          type="button"
-          className={`va-recordings-pill va-lock-pill ${speaker.active ? "va-lock-on" : ""}`}
-          onClick={() => setLockOpen(true)}
-        >
-          {lockLabel}
-          {rejectedRecently && <span className="va-lock-alert">denied</span>}
-        </button>
-      )}
-
-      {lockOpen && speaker && (
-        <div className="va-drawer-scrim" onClick={() => setLockOpen(false)}>
-          <aside
-            className="va-drawer"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Voice lock"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="va-drawer-head">
-              <div>
-                <h3>Voice lock</h3>
-                <p>Only your enrolled voice can say “Hey Asha”. Processed on this device, never uploaded.</p>
-              </div>
-              <button type="button" className="va-close" onClick={() => setLockOpen(false)} aria-label="Close">
-                ×
-              </button>
-            </div>
-
-            {!speaker.available && (
-              <p className="va-sub">
-                {speaker.loading
-                  ? "Loading the voice model… (a few seconds)"
-                  : `Voice lock is unavailable${speaker.error ? `: ${speaker.error}` : "."} Voice commands still work for everyone.`}
-              </p>
-            )}
-
-            {speaker.available && (
-              <>
-                <p className="va-sub">
-                  Status:{" "}
-                  <strong>
-                    {speaker.enrolled
-                      ? speaker.enabled
-                        ? "your voice is enrolled and the lock is on"
-                        : "your voice is enrolled, lock is off"
-                      : "no voice enrolled yet"}
-                  </strong>
-                </p>
-
-                {speaker.enroll_status === "capturing" || speaker.enrolling ? (
-                  <div className="va-enroll">
-                    <p className="va-title">Keep talking…</p>
-                    <p className="va-sub">{speaker.enroll_message ?? "Speak naturally for about 15 seconds."}</p>
-                    <div className="va-countdown">
-                      <span style={{ width: `${Math.round(speaker.enroll_progress * 100)}%` }} />
-                    </div>
-                    <button
-                      type="button"
-                      className="va-btn va-btn-ghost va-btn-wide"
-                      disabled={busy}
-                      onClick={() => void callSpeaker("enroll/cancel", { method: "POST" })}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="va-btn va-btn-wide"
-                      disabled={busy || mic !== "ready"}
-                      onClick={() => void callSpeaker("enroll/start", { method: "POST" })}
-                    >
-                      {speaker.enrolled ? "Re-enroll my voice" : "Enroll my voice"}
-                    </button>
-                    {mic !== "ready" && <p className="va-error">Allow the microphone first.</p>}
-                    {speaker.enroll_status === "processing" && <p className="va-sub">{speaker.enroll_message}</p>}
-                    {speaker.enroll_status === "done" && <p className="va-sub">{speaker.enroll_message}</p>}
-                    {speaker.enroll_status === "failed" && <p className="va-error">{speaker.enroll_message}</p>}
-                  </>
-                )}
-
-                {speaker.enrolled && !speaker.enrolling && (
-                  <div className="va-lock-settings">
-                    <label className="va-lock-row">
-                      <input
-                        type="checkbox"
-                        checked={speaker.enabled}
-                        disabled={busy}
-                        onChange={(event) => void callSpeaker("settings", post({ enabled: event.target.checked }))}
-                      />
-                      <span>Only respond to my voice</span>
-                    </label>
-                    <label className="va-lock-row va-lock-col">
-                      <span>
-                        Strictness: <strong>{speaker.threshold.toFixed(2)}</strong>
-                        <em> (higher = stricter; lower if Asha ignores you)</em>
-                      </span>
-                      <input
-                        type="range"
-                        min={0.1}
-                        max={0.7}
-                        step={0.05}
-                        value={speaker.threshold}
-                        disabled={busy}
-                        onChange={(event) => void callSpeaker("settings", post({ threshold: Number(event.target.value) }))}
-                      />
-                    </label>
-                    <p className="va-sub">
-                      Last check:{" "}
-                      {speaker.last_score === null
-                        ? "none yet. Say “Hey Asha”."
-                        : `score ${speaker.last_score.toFixed(2)} → ${speaker.last_ok ? "accepted" : "ignored"}`}
-                    </p>
-                    <button
-                      type="button"
-                      className="va-btn va-btn-ghost va-btn-wide"
-                      disabled={busy}
-                      onClick={() => void callSpeaker("voiceprint", { method: "DELETE" })}
-                    >
-                      Delete my voiceprint
-                    </button>
-                  </div>
-                )}
-              </>
-            )}
-            {actionError && <p className="va-error" role="alert">{actionError}</p>}
-          </aside>
+      {voice.clarify && (
+        <div className="va-stage">
+          <section className="va-overlay va-awake" aria-live="assertive" aria-label="Which patient?">
+            <div className="va-head"><span className="va-dot" /><span className="va-kicker">Which patient?</span></div>
+            <p className="va-sub">Say a name or “the second one”. Or tap.</p>
+            <ul className="va-list">
+              {voice.clarify.options.map((o, i) => (
+                <li key={o.id} className="va-item">
+                  <button type="button" className="va-btn va-btn-wide" onClick={() => chooseOption(o.id)}>{i + 1}. {o.name}{o.detail ? ` · ${o.detail}` : ""}</button>
+                </li>
+              ))}
+            </ul>
+          </section>
         </div>
       )}
 

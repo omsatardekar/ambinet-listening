@@ -39,6 +39,8 @@ from typing import Any, Callable
 
 import numpy as np
 
+from . import voice_commands
+
 logger = logging.getLogger("ambient_demo.wakeword")
 
 SAMPLE_RATE = 16000
@@ -52,12 +54,14 @@ SILENCE_WARNING_SECONDS = 5.0
 END_SILENCE_SECONDS = 0.30         # pause that closes a phrase and triggers decoding
 MAX_PHRASE_SECONDS = 12.0          # force a decode during long speech
 MIN_SPEECH_FRAMES = 3              # ignore clicks shorter than ~100 ms
+CLARIFY_SECONDS = 15.0             # how long Asha waits for the answer to "which patient?"
 JOIN_GAP_SECONDS = 2.0             # "start" ... "recording" said as two phrases are joined if this close
 PRE_ROLL_FRAMES = 10               # audio fed to the recognizer before the detected onset
 RING_FRAMES = 160                  # ~5 s of recent audio kept for exact start trimming
 START_TRIM_SECONDS = 0.10          # drop this much after "recording" so its tail is not saved
 STOP_TRIM_SECONDS = 0.08           # cut this much before "hey" so its onset is not saved
 MIN_CONFIDENCE = 0.45
+MIN_WAKE_CONFIDENCE = 0.25         # "Hey Asha" is decoded from a short phrase among near neighbours (asia, ashe ...), so its confidence is naturally lower
 SESSION_ID_PATTERN = re.compile(r"^\d{8}-\d{6}-[a-f0-9]{6}$")
 
 MODEL_NAME = os.getenv("ASHA_VOICE_MODEL", "vosk-model-small-en-in-0.4")
@@ -65,7 +69,7 @@ MODEL_ROOT = Path(os.getenv("ASHA_MODEL_DIR", Path(__file__).resolve().parents[2
 MODEL_URL = f"https://alphacephei.com/vosk/models/{MODEL_NAME}.zip"
 
 HEY_WORDS = ("hey", "hay", "hi", "hello", "okay")
-# "Asha" is easily heard as a near neighbour (especially with an accent); the speaker lock still has to approve the voice.
+# "Asha" is easily heard as a near neighbour (especially with an accent).
 ASHA_WORDS = ("asha", "asia", "ashe", "ash", "asher")  # all present in the en-in model vocabulary
 RECORD_WORDS = {"recording", "record"}
 GRAMMAR = json.dumps(
@@ -108,7 +112,7 @@ def find_wake(tokens: list[Token]) -> int:
         if (
             tokens[i].word in ASHA_WORDS
             and tokens[i - 1].word in HEY_WORDS
-            and min(tokens[i].conf, tokens[i - 1].conf) >= MIN_CONFIDENCE
+            and min(tokens[i].conf, tokens[i - 1].conf) >= MIN_WAKE_CONFIDENCE
         ):
             return i
     return -1
@@ -146,12 +150,22 @@ def ensure_model(path: Path | None = None) -> Path:
 class WakeWordService:
     """Voice-controlled recorder. Every recording is one WAV file in ``recordings_dir``."""
 
-    def __init__(self, recordings_dir: Path, speaker_gate: Any = None):
+    def __init__(self, recordings_dir: Path):
         self._recordings_dir = Path(recordings_dir)
-        self._speaker_gate = speaker_gate          # optional SpeakerGate: only the enrolled voice may command
-        self._seg_audio: list[bytes] = []          # raw frames of the phrase being decoded (for the speaker check)
-        self._rejected_at = 0.0
-        self._carry: tuple[list[Token], bytes] | None = None   # a phrase that ended with "start"/"stop", waiting for "recording"
+        self._carry: list[Token] | None = None     # a phrase that ended with "start"/"stop", waiting for "recording"
+        # Two small vocabularies, so "Hey Asha" is always recognised from the same tiny list that has always worked:
+        #   GRAMMAR            wake word, start / stop recording (used whenever the assistant is asleep or recording)
+        #   _command_grammar   the commands and patient names (used only for the few seconds after "Hey Asha")
+        self._command_grammar: str | None = None
+        self._clarify_grammar: str | None = None
+        self._dialog: dict[str, Any] | None = None             # a referral or task being created by voice, one question at a time
+        self._context_patient: str | None = None               # the patient whose chart or visit is open on screen
+        self._seg_audio: list[bytes] = []
+        self._index: dict[str, dict[str, Any]] = {}
+        self._directory: dict[str, dict[str, Any]] = {}
+        self._clarify: dict[str, Any] | None = None
+        self._intent_seq = 0
+        self._last_intent: dict[str, Any] | None = None
         self._lock = threading.RLock()
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=512)
@@ -199,8 +213,6 @@ class WakeWordService:
             return
         self._loading = True
         self._emit("loading")
-        if self._speaker_gate is not None:
-            self._speaker_gate.start()             # loads the speaker model in the background
         try:
             import vosk
 
@@ -230,7 +242,19 @@ class WakeWordService:
             self._emit("unavailable")
 
     def _new_recognizer(self) -> Any:
-        recognizer = self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE, GRAMMAR)
+        return self._recognizer_for(self._grammar_now())
+
+    def _grammar_now(self) -> str | None:
+        with self._lock:
+            if self._dialog is not None:
+                return self._dialog["grammar"]               # None = free speech (the reason, the task text)
+            if self._clarify is not None and self._clarify_grammar:
+                return self._clarify_grammar
+            awake = self._state == "awake" and time.monotonic() <= self._armed_until
+            return self._command_grammar if (awake and self._command_grammar and self._writer is None) else GRAMMAR
+
+    def _recognizer_for(self, grammar: str | None) -> Any:
+        recognizer = self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE, grammar) if grammar else self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
         recognizer.SetWords(True)
         return recognizer
 
@@ -284,8 +308,9 @@ class WakeWordService:
                 "last_command": self._last_command,
                 "heard": self._heard,
                 "heard_age": round(now - self._heard_at, 1) if self._heard_at else None,
-                "speaker": self._speaker_gate.status() if self._speaker_gate is not None else None,
-                "speaker_rejected_age": round(now - self._rejected_at, 1) if self._rejected_at else None,
+                "intent": self._last_intent,
+                "clarify": self._clarify_public(),
+                "dialog": self._dialog_public(),
                 "recordings": list(self._recordings),
                 "error": self._error,
                 "event": self._last_event,
@@ -361,6 +386,28 @@ class WakeWordService:
         path = self._path_for(session_id)
         return path if path.is_file() else None
 
+    def delete_recording(self, session_id: str) -> bool:
+        """Remove one saved microphone recording (the file and its place in the list)."""
+        if not SESSION_ID_PATTERN.fullmatch(session_id):
+            return False
+        with self._lock:
+            if self._state == "recording" and self._session_id == session_id:
+                return False
+            before = len(self._recordings)
+            self._recordings = [r for r in self._recordings if r["session_id"] != session_id]
+            found = len(self._recordings) != before
+        path = self._path_for(session_id)
+        try:
+            if path.is_file():
+                path.unlink()
+                found = True
+        except OSError:
+            logger.warning("Could not remove recording %s", path.name)
+            return False
+        if found:
+            self._emit("recording_deleted")
+        return found
+
     # ── audio input (called from the WebSocket handler) ──────────────
 
     def accept_audio(self, frame: bytes) -> None:
@@ -409,9 +456,6 @@ class WakeWordService:
 
     def _segment(self, frame: bytes, rms: float, start_frame: int) -> None:
         is_speech = rms > max(0.008, self._noise * 3.0)
-        gate = self._speaker_gate
-        if gate is not None and gate.enrolling and gate.feed(frame, is_speech):
-            self._emit("enrolment_captured")
         if not self._in_speech:
             if not is_speech:
                 self._noise = 0.97 * self._noise + 0.03 * rms
@@ -444,11 +488,7 @@ class WakeWordService:
         self._seg_frames += 1
         self._seg_audio.append(frame)
         # Quiet microphones recognise poorly: bring the speech level to a usable range.
-        gain = min(8.0, max(1.0, 0.06 / max(self._speech_rms, 1e-4)))
-        if gain > 1.05:
-            samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32) * gain
-            frame = np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
-        self._recognizer.AcceptWaveform(frame)
+        self._recognizer.AcceptWaveform(self._gain(frame))
 
     def _finish_phrase(self) -> None:
         self._in_speech = False
@@ -458,35 +498,39 @@ class WakeWordService:
             return
         logger.info("Heard %r (decoded in %.0f ms)", result.get("text", ""), (time.monotonic() - started) * 1000)
         tokens = tokens_from_result(result, self._seg_offset)
-        audio = b"".join(self._seg_audio)
-        # "start" / "stop" and "recording" can fall into two phrases when the speaker pauses between them: join them, and check the voice on the joined audio.
+        # "start" / "stop" and "recording" can fall into two phrases when the speaker pauses between them: join them.
         carry, self._carry = self._carry, None
-        if carry and tokens and tokens[0].word in RECORD_WORDS and 0 <= tokens[0].start - carry[0][-1].end <= JOIN_GAP_SECONDS * SAMPLE_RATE:
-            tokens, audio = carry[0] + tokens, carry[1] + audio
-        if tokens and not self._speaker_allows(tokens, audio):
-            return
+        if carry and tokens and tokens[0].word in RECORD_WORDS and 0 <= tokens[0].start - carry[-1].end <= JOIN_GAP_SECONDS * SAMPLE_RATE:
+            tokens = carry + tokens
         if tokens and tokens[-1].word in ("start", "stop"):
-            self._carry = (tokens, audio)
+            self._carry = tokens
+        wake = find_wake(tokens)
+        if wake >= 0 and self._writer is None and self._command_grammar and find_command(tokens, "start", after=wake + 1) < 0:
+            spoken_after = len(self._seg_audio) * FRAME_SAMPLES - (tokens[wake].end - self._seg_offset)
+            if spoken_after > 0.45 * SAMPLE_RATE:                      # "Hey Asha show appointments" in one breath: decode what follows with the command vocabulary
+                self._handle_tokens(tokens[: wake + 1])
+                self._redecode_command(tokens[wake].end - self._seg_offset)
+                return
         self._handle_tokens(tokens)
 
-    def _speaker_allows(self, tokens: list[Token], audio_bytes: bytes) -> bool:
-        """Speaker gate: a recognised command phrase must come from the enrolled voice."""
-        gate = self._speaker_gate
-        if gate is None:
-            return True
-        if gate.enrolling:
-            return False                           # enrolment speech must not trigger commands
-        if not gate.active:
-            return True
-        audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        allowed, score = gate.verify(audio)
-        if not allowed:
+    def _gain(self, frame: bytes) -> bytes:
+        gain = min(8.0, max(1.0, 0.06 / max(self._speech_rms, 1e-4)))
+        if gain <= 1.05:
+            return frame
+        samples = np.frombuffer(frame, dtype=np.int16).astype(np.float32) * gain
+        return np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
+
+    def _redecode_command(self, from_sample: int) -> None:
+        recognizer = self._recognizer_for(self._command_grammar or GRAMMAR)
+        first = max(0, from_sample // FRAME_SAMPLES - 1)
+        for frame in self._seg_audio[first:]:
+            recognizer.AcceptWaveform(self._gain(frame))
+        text = json.loads(recognizer.FinalResult()).get("text", "").replace("[unk]", "").strip()
+        logger.info("Heard after the wake word: %r", text)
+        if text:
             with self._lock:
-                self._heard = "another voice (ignored)"
-                self._heard_at = self._rejected_at = time.monotonic()
-            logger.info("Ignoring %r: not the enrolled speaker (score=%s)", [t.word for t in tokens], score)
-            self._emit("speaker_rejected")
-        return allowed
+                self._heard, self._heard_at = f"hey asha {text}", time.monotonic()
+            self._dispatch(text)
 
     # ── command state machine ────────────────────────────────────────
 
@@ -505,6 +549,8 @@ class WakeWordService:
             awake = self._state == "awake" and now <= self._armed_until
             pending_cut = self._stop_cut if now <= self._stop_cut_until else None
 
+        if not recording and (self._answer_dialog(tokens) or self._answer_clarification(tokens)):
+            return
         wake = find_wake(tokens)
         if recording:
             stop = find_command(tokens, "stop")
@@ -537,12 +583,215 @@ class WakeWordService:
             start = find_command(tokens, "start", after=wake + 1)
             if start >= 0:
                 self._begin_voice_recording(tokens[start])
+            elif len(tokens) > wake + 1:
+                self._dispatch(" ".join(t.word for t in tokens[wake + 1:]))
             return
 
         if awake:
             start = find_command(tokens, "start")
             if start >= 0:
                 self._begin_voice_recording(tokens[start])
+            else:
+                self._dispatch(" ".join(t.word for t in tokens))
+
+    # ── spoken navigation ("show appointments", "show summary of Raman") ─
+
+    def _has_word(self, word: str) -> bool:
+        try:
+            return self._model is not None and self._model.vosk_model_find_word(word) != -1
+        except Exception:
+            return False
+
+    def set_directory(self, entries: list[dict[str, Any]]) -> None:
+        """The doctor's patients (id, name, first, last, mrn, detail), so their names and numbers can be said. Takes effect from the next phrase."""
+        grammar, index = voice_commands.build_directory(entries, self._has_word)
+        with self._lock:
+            self._directory = {e["id"]: e for e in entries[: voice_commands.MAX_PATIENTS]}
+            self._index = index
+            self._command_grammar = grammar
+        logger.info("Voice directory: %d patients, %d phrases", len(self._directory), len(index))
+
+    def _dispatch(self, text: str) -> None:
+        meaning = voice_commands.lookup(self._index, text)
+        if meaning is None:
+            return
+        if meaning["action"] not in ("patient", "dialog"):
+            self._publish_intent({**meaning, "heard": text})
+            return
+        if meaning["action"] == "dialog":
+            self.begin_dialog(meaning["kind"], None)
+            return
+        options = [self._directory[i] for i in meaning["patients"] if i in self._directory]
+        if len(options) == 1:
+            self._patient_chosen(meaning["view"], options[0], text)
+        elif len(options) > 1:
+            grammar, answers = voice_commands.clarify_grammar(options, self._has_word)
+            with self._lock:
+                self._clarify = {"view": meaning["view"], "options": options, "answers": answers, "until": time.monotonic() + CLARIFY_SECONDS}
+                self._clarify_grammar = grammar
+            self._emit("clarify")
+
+    def _answer_clarification(self, tokens: list[Token]) -> bool:
+        with self._lock:
+            pending = self._clarify
+        if pending is None:
+            return False
+        text = " ".join(t.word for t in tokens)
+        if text not in pending["answers"]:
+            return False
+        choice = pending["answers"][text]
+        self._end_clarification()
+        if choice is not None:
+            self._patient_chosen(pending["view"], pending["options"][choice], text)
+        else:
+            self._publish_intent({"action": "go", "target": "stay", "heard": text})
+        return True
+
+    def _patient_chosen(self, view: str, entry: dict[str, Any], heard: str) -> None:
+        if view in ("referral", "task"):
+            self.begin_dialog(view, entry)
+        else:
+            self._publish_intent({"action": "patient", "view": view, "patient_id": entry["id"], "label": entry["name"], "heard": heard})
+
+    # ── creating a referral or a task by voice ───────────────────────
+
+    def set_context(self, patient_id: str | None) -> None:
+        with self._lock:
+            self._context_patient = patient_id
+
+    def begin_dialog(self, kind: str, entry: dict[str, Any] | None) -> None:
+        """Start asking: a referral goes patient -> specialty -> urgency -> reason; a task goes (patient) -> its text."""
+        entry = entry or (self._directory.get(self._context_patient or "") if self._context_patient else None)
+        if kind == "referral" and entry is None:
+            self._publish_intent({"action": "say", "text": "Open a patient first, or say the patient's name, for example: create a referral for Raman."})
+            return
+        step = "specialty" if kind == "referral" else "title"
+        with self._lock:
+            self._dialog = {"kind": kind, "patient": entry, "data": {}, "buf": [], "last_speech": 0.0}
+        self._dialog_step(step)
+
+    def _dialog_step(self, step: str) -> None:
+        grammar, answers = voice_commands.dialog_grammar(step, self._has_word)
+        with self._lock:
+            d = self._dialog
+            if d is None:
+                return
+            d.update(step=step, grammar=grammar, answers=answers, buf=[], last_speech=0.0, until=time.monotonic() + (45.0 if grammar is None else 20.0))
+        self._emit("dialog")
+
+    def _dialog_public(self) -> dict[str, Any] | None:
+        d = self._dialog
+        if d is None:
+            return None
+        options = sorted({v for v in d["answers"].values() if v != "__cancel__"}) if d["step"] == "specialty" else (["Routine", "Urgent"] if d["step"] == "urgency" else [])
+        return {"kind": d["kind"], "step": d["step"], "prompt": voice_commands.PROMPTS[d["step"]], "patient": d["patient"]["name"] if d["patient"] else None,
+                "data": dict(d["data"]), "options": options, "heard": " ".join(d["buf"]), "left": round(max(0.0, d["until"] - time.monotonic()), 1)}
+
+    def _answer_dialog(self, tokens: list[Token]) -> bool:
+        with self._lock:
+            d = self._dialog
+        if d is None:
+            return False
+        text = " ".join(t.word for t in tokens)
+        if d["grammar"] is None:                                           # free speech: collect it, finish after a pause
+            if text in ("cancel", "never mind") and not d["buf"]:
+                self.dialog_cancel()
+                return True
+            with self._lock:
+                d["buf"].append(text)
+                d["last_speech"] = time.monotonic()
+                d["until"] = max(d["until"], time.monotonic() + 10.0)
+            self._emit("dialog")
+            return True
+        value = d["answers"].get(text)
+        if value is None:
+            return False
+        self._dialog_answered(value)
+        return True
+
+    def _dialog_answered(self, value: str) -> None:
+        with self._lock:
+            d = self._dialog
+        if d is None:
+            return
+        if value == "__cancel__":
+            self.dialog_cancel()
+        elif d["step"] == "specialty":
+            d["data"]["specialty"] = value
+            self._dialog_step("urgency")
+        elif d["step"] == "urgency":
+            d["data"]["urgency"] = value
+            self._dialog_step("reason")
+
+    def dialog_answer(self, text: str) -> None:
+        """An answer tapped or typed on screen instead of spoken."""
+        with self._lock:
+            d = self._dialog
+        if d is None:
+            return
+        text = text.strip()
+        if d["grammar"] is None:
+            if text:
+                d["buf"] = [text]
+                self._finish_dialog()
+            return
+        key = text.lower()
+        value = d["answers"].get(key) or next((v for v in d["answers"].values() if v.lower() == key and v != "__cancel__"), None)
+        if value:
+            self._dialog_answered(value)
+
+    def dialog_cancel(self) -> None:
+        with self._lock:
+            had = self._dialog is not None
+            self._dialog = None
+        if had:
+            self._emit("dialog_cancelled")
+            self._publish_intent({"action": "say", "text": "Cancelled."})
+
+    def _finish_dialog(self) -> None:
+        with self._lock:
+            d, self._dialog = self._dialog, None
+        if d is None:
+            return
+        text = " ".join(d["buf"]).strip()
+        text = text[:1].upper() + text[1:]
+        if d["kind"] == "referral":
+            self._publish_intent({"action": "referral_draft", "patient_id": d["patient"]["id"], "label": d["patient"]["name"], "specialty": d["data"].get("specialty"), "urgency": d["data"].get("urgency", "routine"), "reason": text})
+        else:
+            self._publish_intent({"action": "task_draft", "title": text, "patient_id": d["patient"]["id"] if d["patient"] else None, "label": d["patient"]["name"] if d["patient"] else None})
+
+    def _end_clarification(self) -> None:
+        with self._lock:
+            self._clarify = None
+            self._clarify_grammar = None
+
+    def _clarify_public(self) -> dict[str, Any] | None:
+        c = self._clarify
+        if c is None:
+            return None
+        return {"view": c["view"], "left": round(max(0.0, c["until"] - time.monotonic()), 1),
+                "options": [{"id": o["id"], "name": o["name"], "detail": o.get("detail", "")} for o in c["options"]]}
+
+    def _publish_intent(self, intent: dict[str, Any]) -> None:
+        with self._lock:
+            self._intent_seq += 1
+            self._last_intent = {"seq": self._intent_seq, **intent}
+            if self._state == "awake":                  # the command was understood: the turn is over, the next one starts with "Hey Asha"
+                self._state, self._armed_until = "listening", 0.0
+        logger.info("Voice command: %s", {k: v for k, v in intent.items() if k != "heard"})
+        self._emit("intent")
+
+    def choose_option(self, patient_id: str) -> None:
+        """The doctor tapped one of the options instead of saying it."""
+        with self._lock:
+            pending = self._clarify
+        if pending is None:
+            return
+        for o in pending["options"]:
+            if o["id"] == patient_id:
+                self._end_clarification()
+                self._publish_intent({"action": "patient", "view": pending["view"], "patient_id": o["id"], "label": o["name"], "heard": "tapped"})
+                return
 
     def _begin_voice_recording(self, last_word: Token) -> None:
         self._set_command("start")
@@ -574,6 +823,21 @@ class WakeWordService:
             )
 
     def _expire_wake_window(self) -> None:
+        with self._lock:
+            d = self._dialog
+            timed_out = d is not None and time.monotonic() > d["until"]
+            done_talking = d is not None and d["grammar"] is None and bool(d["buf"]) and time.monotonic() - d["last_speech"] > 2.2
+        if done_talking:
+            self._finish_dialog()
+        elif timed_out:
+            with self._lock:
+                self._dialog = None
+            self._emit("dialog_expired")
+        with self._lock:
+            lapsed = self._clarify is not None and time.monotonic() > self._clarify["until"]
+        if lapsed:
+            self._end_clarification()
+            self._emit("clarify_expired")
         with self._lock:
             expired = self._state == "awake" and time.monotonic() > self._armed_until
             if expired:

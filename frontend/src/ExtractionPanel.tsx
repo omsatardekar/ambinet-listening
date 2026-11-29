@@ -12,7 +12,8 @@ import type { Ctx, Derived, Extraction, FactEvidence, JobStatus, SourceRequest }
  * Nothing about how the summary is produced is shown to the user; everything is an unvalidated draft for clinician review.
  */
 
-type Props = { runId: string | null; encounterId?: string };
+/** The web app also passes: autoStart (begin by itself), jobId (show a job that already exists) and onDone (called once the summary is ready). */
+type Props = { runId: string | null; encounterId?: string; autoStart?: boolean; jobId?: string | null; onDone?: (jobId: string) => void };
 
 const TERMINAL = ["completed", "completed_with_warnings", "failed"];
 
@@ -176,13 +177,16 @@ function Summary({ extraction, derived, job }: { extraction: Extraction; derived
 
 /* ---------- container ---------------------------------------------------------------------------------------------------------------- */
 
-export default function ExtractionPanel({ runId, encounterId }: Props) {
+export default function ExtractionPanel({ runId, encounterId, autoStart, jobId: existingJobId, onDone }: Props) {
   const [job, setJob] = useState<JobStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [extraction, setExtraction] = useState<Extraction | null>(null);
   const [derived, setDerived] = useState<Derived | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const source = useRef<EventSource | null>(null);
+  const doneRef = useRef(onDone);
+  doneRef.current = onDone;
+  const began = useRef(false);
 
   const loadResult = useCallback(async (jobId: string) => {
     const [r, e] = await Promise.all([fetch(`/api/extraction/${jobId}/result`), fetch(`/api/extraction/${jobId}/evidence`)]);
@@ -190,6 +194,7 @@ export default function ExtractionPanel({ runId, encounterId }: Props) {
     const body = await r.json();
     setExtraction(body.extraction);
     if (e.ok) setDerived(await e.json());
+    doneRef.current?.(jobId);
   }, []);
 
   const follow = useCallback((jobId: string) => {
@@ -226,6 +231,12 @@ export default function ExtractionPanel({ runId, encounterId }: Props) {
     if (!r.ok) { setError(friendlyError(j.code)); return; }
     follow(j.job_id);
   };
+
+  useEffect(() => {
+    if (began.current) return;
+    if (existingJobId) { began.current = true; follow(existingJobId); }
+    else if (autoStart && (runId || encounterId)) { began.current = true; void start(); }
+  }, [autoStart, existingJobId, runId, encounterId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const running = !!job && !TERMINAL.includes(job.status);
   const failed = job?.status === "failed";

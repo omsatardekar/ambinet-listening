@@ -29,7 +29,7 @@ function Band({ id, letter, title, caption, tone, children }: { id: string; lett
         <div><h3 className="font-display text-xl font-semibold tracking-tight text-white">{title}</h3><p className="text-sm text-slate-400">{caption}</p></div>
         <span className="h-px flex-1 bg-gradient-to-r from-white/25 to-transparent" aria-hidden />
       </header>
-      <div className="grid gap-7 lg:pl-[72px]">{children}</div>
+      <div className="grid grid-cols-[minmax(0,1fr)] gap-7 lg:pl-[72px]">{children}</div>
     </section>
   );
 }
@@ -357,7 +357,7 @@ function Review({ note, checks }: { note: SoapNote; checks: SoapResult["review"]
 
 /* ---------- the whole note --------------------------------------------------------------------------------------------------------------- */
 
-export default function NoteView({ result }: { result: SoapResult }) {
+export default function NoteView({ result, signed }: { result: SoapResult; signed?: { by: string | null; at: string | null } }) {
   const { note, review, markdown } = result;
   const [active, setActive] = useState("soap-s");
   const e = note.encounter;
@@ -368,7 +368,9 @@ export default function NoteView({ result }: { result: SoapResult }) {
           <div>
             <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-300">Progress note</p>
             <h3 className="mt-1 font-display text-3xl font-semibold tracking-tight text-white">{has(e.visit_type) ? e.visit_type : "Outpatient visit"} · SOAP</h3>
-            <p className="mt-2 inline-flex items-center gap-2 rounded-full bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-300/30"><span className="h-1.5 w-1.5 rounded-full bg-amber-300" aria-hidden />Draft · pending clinician signature</p>
+            {signed
+              ? <p className="mt-2 inline-flex items-center gap-2 rounded-full bg-emerald-400/10 px-3 py-1 text-xs font-medium text-emerald-200 ring-1 ring-emerald-300/30"><span className="h-1.5 w-1.5 rounded-full bg-emerald-300" aria-hidden />Signed{signed.by ? ` by ${signed.by}` : ""}{signed.at ? ` · ${new Date(signed.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}</p>
+              : <p className="mt-2 inline-flex items-center gap-2 rounded-full bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200 ring-1 ring-amber-300/30"><span className="h-1.5 w-1.5 rounded-full bg-amber-300" aria-hidden />Draft · pending clinician signature</p>}
           </div>
           <Tools markdown={markdown} encounter={e.encounter_id} />
         </div>
@@ -381,9 +383,9 @@ export default function NoteView({ result }: { result: SoapResult }) {
         </dl>
       </div>
 
-      <div className="mt-8 grid gap-6 lg:grid-cols-[88px_1fr]">
+      <div className="mt-8 grid gap-6 lg:grid-cols-[88px_minmax(0,1fr)]">
         <Rail active={active} setActive={setActive} />
-        <div className="grid gap-14">
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-14">
           <Subjective s={note.subjective} />
           <Objective o={note.objective} />
           <Assessment a={note.assessment} />
