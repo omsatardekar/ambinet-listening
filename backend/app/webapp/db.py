@@ -41,6 +41,21 @@ def database_url() -> str | URL:
     return f"sqlite:///{(folder / 'webapp.db').as_posix()}"
 
 
+AZURE_SQL_SETTINGS = ("AZURE_SQL_SERVER", "AZURE_SQL_DATABASE", "AZURE_SQL_USER", "AZURE_SQL_PASSWORD")
+
+
+def database_info() -> dict[str, object]:
+    """Which database this server is using and why (no server names, no secrets). The choice depends ONLY on what is in .env, never on whether a connection works:
+    a firewall rule can make Azure SQL reachable, but it cannot make the app choose it."""
+    if os.getenv("DATABASE_URL", "").strip():
+        return {"kind": "custom", "reason": "DATABASE_URL is set"}
+    missing = [name for name in AZURE_SQL_SETTINGS if not os.getenv(name, "").strip()]
+    if not missing:
+        return {"kind": "azure_sql", "reason": "all four AZURE_SQL_* settings are present"}
+    return {"kind": "sqlite", "reason": "local file local_data/webapp.db: " + ("none of the AZURE_SQL_* settings are set" if len(missing) == 4 else "these AZURE_SQL_* settings are missing or empty: " + ", ".join(missing)),
+            "missing": missing}
+
+
 _engine: Engine | None = None
 _factory: sessionmaker[Session] | None = None
 
@@ -48,10 +63,16 @@ _factory: sessionmaker[Session] | None = None
 def get_engine() -> Engine:
     global _engine, _factory
     if _engine is None:
+        info = database_info()
+        if info["kind"] == "sqlite":
+            # Silent fallbacks lose data (visits would be saved on this computer only), so say it loudly, and refuse when the demo must use Azure SQL.
+            logger.warning("USING THE LOCAL SQLITE DATABASE (%s). Patients and visits saved now will NOT appear on other computers.", info["reason"])
+            if os.getenv("REQUIRE_AZURE_SQL", "").strip().lower() in ("1", "true", "yes"):
+                raise RuntimeError("REQUIRE_AZURE_SQL is set but Azure SQL is not configured: " + str(info["reason"]))
         url = database_url()
         _engine = create_engine(url, pool_pre_ping=True, future=True)
         _factory = sessionmaker(bind=_engine, expire_on_commit=False)
-        logger.info("Web app database: %s", _engine.dialect.name)
+        logger.info("Web app database: %s (%s)", _engine.dialect.name, info["kind"])
     return _engine
 
 

@@ -85,7 +85,7 @@ soap_service = register_soap_routes(app, run_result=progress_manager.result)
 
 # Web app: sign-in and roles (users live in Azure SQL, or a local SQLite file for development).
 from .webapp import auth as webapp_auth  # noqa: E402
-from .webapp.db import get_engine as _webapp_engine, init_db as _webapp_init_db  # noqa: E402
+from .webapp.db import database_info as _webapp_database_info, get_engine as _webapp_engine, init_db as _webapp_init_db  # noqa: E402
 from sqlalchemy.orm import Session as _DbSession  # noqa: E402
 
 app.include_router(webapp_auth.router)
@@ -216,6 +216,7 @@ def health() -> dict[str, Any]:
             for names in duplicates
         ],
         "wake_word": voice_service.health(),
+        "database": _webapp_database_info(),
     }
 
 

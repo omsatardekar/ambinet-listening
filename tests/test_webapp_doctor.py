@@ -52,6 +52,12 @@ class FakeStore:
         d.mkdir(exist_ok=True)
         return d
 
+    def save(self, job):
+        self.jobs[job["job_id"]] = job
+
+    def write(self, job_id, name, obj):
+        self.files[(job_id, name)] = obj
+
 
 class FakeBlobs:
     """Just enough of the storage client to see what was written where."""
@@ -77,6 +83,13 @@ class FakeBlobs:
 
                     def start_copy_from_url(b, url):
                         blobs[name][blob] = b"audio"
+
+                    def exists(b):
+                        return blob in blobs.get(name, {})
+
+                    def download_blob(b):
+                        data = blobs[name][blob]
+                        return SimpleNamespace(readall=lambda: data)
                 return B()
         return C()
 
@@ -582,3 +595,121 @@ def test_style_only_changes_are_dropped_and_points_are_matched_to_their_own_line
     assert topics == ["Chief complaint"]                                       # the two style-only answers settle their points; the unanswered one still needs the doctor
     assert out["items"][0]["path"] == "subjective.chief_complaint" and out["items"][0]["snippet"] == "Cough"      # matched by its reference, not by guessing from words
     assert suggest._trivial("Heart sounds normal.", "Heart sounds are normal.") and not suggest._trivial("burning for 3 days", "burning for 3 weeks")
+
+
+
+# ------------------------------------------------------------------ a visit processed on ANOTHER computer: transcript and summary come back from storage
+def _visit_from_another_computer(env, *, note=True):
+    """A visit as the office laptop sees it: the database row is there, but the run is unknown, there is no local copy and no local summary job."""
+    pid, appt = make_patient(env)
+    c = login(env)
+    eid = start(c, appt).json()["id"]
+    with env.factory() as s:
+        enc = s.get(Encounter, eid)
+        enc.status, enc.run_id, enc.recording_no, enc.extraction_job_id = "review", "z" * 32, "07", "newjob" + "0" * 6
+        if note:
+            enc.note_json = json.dumps({"note": NOTE, "review": {}, "markdown": "# Note"})
+        s.commit()
+        folder = f"{archive.container_name('PAT-100001')}/{archive.folder_name(enc)}"
+    return c, eid, folder.split("/", 1)
+
+
+def _put(env, container, name, doc):
+    env.blobs.containers.setdefault(container, {})[name] = json.dumps(doc).encode("utf-8")
+
+
+def test_the_transcript_is_read_back_from_the_patients_storage_folder(env, tmp_path):
+    c, eid, (container, folder) = _visit_from_another_computer(env)
+    assert c.get(f"/api/doctor/encounters/{eid}/transcript").status_code == 404            # nothing anywhere yet
+    _put(env, container, f"{folder}/final_transcript.json", {"encounter_id": "07", "utterances": [{"text": "Hello from storage"}]})
+    r = c.get(f"/api/doctor/encounters/{eid}/transcript")
+    assert r.status_code == 200 and r.json()["utterances"][0]["text"] == "Hello from storage"
+    env.blobs.containers[container].clear()                                                 # a copy is kept on this computer
+    assert c.get(f"/api/doctor/encounters/{eid}/transcript").json()["utterances"][0]["text"] == "Hello from storage"
+
+
+def test_the_transcript_falls_back_to_the_pipeline_output_container(env, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_OUTPUT_CONTAINER", "final-out")
+    c, eid, _ = _visit_from_another_computer(env)
+    _put(env, "final-out", "07final_transcript.json", {"encounter_id": "07", "utterances": [{"text": "From the pipeline container"}]})
+    assert c.get(f"/api/doctor/encounters/{eid}/transcript").json()["utterances"][0]["text"] == "From the pipeline container"
+
+
+def test_the_clinical_summary_is_rebuilt_from_the_saved_document(env):
+    c, eid, _ = _visit_from_another_computer(env)
+    job = "newjob" + "0" * 6
+    assert env.ext.store.load(job) is None
+    _put(env, "extraction-output", "07extraction.json", {"encounter_id": "07", "saved_at": "2026-11-30T10:00:00+00:00", "warnings": ["check the dose"], "source": {"kind": "slm_input"},
+                                                          "extraction": {"symptoms": [{"name": "cough"}]}, "metadata": {"extraction_status": "ok"}, "evidence": {"facts": []}})
+    assert c.get(f"/api/doctor/encounters/{eid}").status_code == 200
+    restored = env.ext.store.load(job)
+    assert restored["status"] == "completed_with_warnings" and restored["warnings"] == ["check the dose"] and restored["encounter_ref"] == "07"
+    assert env.ext.store.read(job, "extraction_raw.json") == {"symptoms": [{"name": "cough"}]}
+    assert env.ext.store.read(job, "metadata.json") == {"extraction_status": "ok"} and env.ext.store.read(job, "evidence.json") == {"facts": []}
+
+
+def test_the_summary_falls_back_to_the_patients_folder_and_an_existing_job_is_left_alone(env):
+    c, eid, (container, folder) = _visit_from_another_computer(env)
+    job = "newjob" + "0" * 6
+    _put(env, container, f"{folder}/clinical_summary.json", {"extraction": {"symptoms": []}, "metadata": {"x": 1}})
+    c.get(f"/api/doctor/encounters/{eid}")
+    assert env.ext.store.read(job, "extraction_raw.json") == {"symptoms": []} and env.ext.store.read(job, "evidence.json") is None
+    # a job this computer already has is never replaced
+    env.ext.store.files[(job, "extraction_raw.json")] = {"symptoms": ["mine"]}
+    doctor._restore_tried.clear()
+    _put(env, "extraction-output", "07extraction.json", {"extraction": {"symptoms": ["theirs"]}, "metadata": {}})
+    c.get(f"/api/doctor/encounters/{eid}")
+    assert env.ext.store.read(job, "extraction_raw.json") == {"symptoms": ["mine"]}
+
+
+def test_nothing_in_storage_changes_nothing_and_storage_is_asked_only_once_a_minute(env, monkeypatch):
+    c, eid, _ = _visit_from_another_computer(env)
+    asked = []
+    real = archive.read_json
+    monkeypatch.setattr(archive, "read_json", lambda container, name: (asked.append(name), real(container, name))[1])
+    doctor._restore_tried.clear()
+    assert c.get(f"/api/doctor/encounters/{eid}").status_code == 200
+    first = len(asked)
+    assert env.ext.store.load("newjob" + "0" * 6) is None and first > 0
+    c.get(f"/api/doctor/encounters/{eid}")
+    assert len(asked) == first                                                                # not asked again straight away
+
+
+def test_a_restored_summary_opens_through_the_real_extraction_routes(env, tmp_path, monkeypatch):
+    """The summary panel asks /api/extraction/<job>/status, /result and /evidence; with the real job store they must answer for a job rebuilt from storage."""
+    from clinical_extraction.api import build_router
+    from clinical_extraction.job_store import JobStore
+    from clinical_extraction.service import ExtractionService
+
+    service = ExtractionService(store=JobStore(tmp_path / "extraction_data"))
+    monkeypatch.setattr(runtime, "extraction", service)
+    env.app.include_router(build_router(service))
+    c, eid, _ = _visit_from_another_computer(env)
+    job = "newjob" + "0" * 6
+    assert c.get(f"/api/extraction/{job}/status").status_code == 404                        # what the office laptop showed
+    _put(env, "extraction-output", "07extraction.json", {"encounter_id": "07", "saved_at": "2026-11-30T10:00:00+00:00", "warnings": [],
+                                                          "extraction": {"symptoms": [{"name": "cough", "evidence_ids": ["SEG0001"]}]}, "metadata": {"extraction_status": "ok"},
+                                                          "evidence": {"facts": [{"path": "symptoms[0]", "segments": []}], "totals": {}}})
+    assert c.get(f"/api/doctor/encounters/{eid}").status_code == 200
+    status = c.get(f"/api/extraction/{job}/status").json()
+    assert status["status"] == "completed" and status["error"] is None
+    result = c.get(f"/api/extraction/{job}/result")
+    assert result.status_code == 200 and result.json()["extraction"]["symptoms"][0]["name"] == "cough" and result.json()["metadata"] == {"extraction_status": "ok"}
+    evidence = c.get(f"/api/extraction/{job}/evidence")
+    assert evidence.status_code == 200 and evidence.json()["facts"][0]["path"] == "symptoms[0]"
+    assert c.get(f"/api/extraction/{job}/evidence", params={"path": "symptoms[0]"}).status_code == 200
+
+
+def test_the_recording_is_downloaded_from_storage_when_this_computer_does_not_have_it(env):
+    c, eid, (container, folder) = _visit_from_another_computer(env)
+    with env.factory() as s:
+        enc = s.get(Encounter, eid)
+        enc.archive_status = "ok"                                                      # the cloud copy was made on the other computer
+        s.commit()
+    assert c.get(f"/api/doctor/encounters/{eid}").json()["has_audio"] is True            # the play button is offered
+    assert c.get(f"/api/doctor/encounters/{eid}/audio").status_code == 404               # ...but the file is not in storage yet
+    env.blobs.containers.setdefault(container, {})[f"{folder}/audio.wav"] = b"RIFFfakewav"
+    r = c.get(f"/api/doctor/encounters/{eid}/audio")
+    assert r.status_code == 200 and r.content == b"RIFFfakewav"
+    env.blobs.containers[container].clear()
+    assert c.get(f"/api/doctor/encounters/{eid}/audio").content == b"RIFFfakewav"          # kept on this computer

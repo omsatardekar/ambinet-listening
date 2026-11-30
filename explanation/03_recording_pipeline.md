@@ -192,6 +192,26 @@ Code: `visit.tsx` + `doctor.py` (document 02).
 
 **If the pipeline fails:** `_sync_run` sees status `failed`, puts the visit **back to `in_progress`**, clears the run, and writes `RECORDING_FAILED` in the audit log. The doctor can send the recording again (subject to the duplicate guard in §6).
 
+### 5b. Opening a visit on a different computer (the office-laptop case)
+
+Two laptops can share one database (Azure SQL) and one storage account, but **not** the files each computer keeps for itself. What lives where:
+
+| Part of a visit | Where it is read from |
+|---|---|
+| Visit, status, **SOAP note** (the draft and the signed text), edits, signature | the **shared database** — the same on every laptop |
+| **Transcript** | the processing run in memory (lost on restart) → this computer's `local_data/encounters/<visit>/` → **Azure Storage** (added) |
+| **Clinical summary** | this computer's `extraction_data/jobs/<job>/` → rebuilt from **Azure Storage** (added) |
+| **Recording** (audio) | this computer's copy → **Azure Storage** (added) |
+
+**What went wrong:** a visit recorded and processed on the home laptop showed its SOAP note on the office laptop, but an empty transcript and summary and a "404 not found" in the terminal. The data *was* in the Azure containers — it was being written there, but the app only ever read the local files (`local_data/` and `extraction_data/` are git-ignored and never leave the laptop that made them).
+
+**The fix** (read-only towards storage; the pipeline is untouched):
+- **Transcript:** if there is no run in memory and no local file, read `final_transcript.json` from the patient's own folder (`patient-100001/enc-…/`), else from the pipeline's final-transcript container (`07final_transcript.json`); a copy is then kept locally.
+- **Clinical summary:** when the visit page opens and this computer has no job for it, rebuild the job from `07extraction.json` in the extraction container (else `clinical_summary.json` from the patient's folder, which has no evidence links). The normal summary panel then works unchanged, because it only asks the local job store. Storage is asked at most once a minute per visit.
+- **Recording:** downloaded once from `audio.wav` in the patient's folder (else the pipeline's audio container) when someone presses play; the play button appears when the cloud copy was recorded as successful.
+
+If a file is genuinely **not in storage** (for example the cloud copy failed, status `local_only`), the page behaves as before: no transcript / summary until that visit is processed again on a computer that has it.
+
 ---
 
 ## 6. What can go wrong and what it means

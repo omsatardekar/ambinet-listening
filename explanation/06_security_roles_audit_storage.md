@@ -156,6 +156,20 @@ State plainly:
 **Encryption in transit:** the browser ↔ backend link is plain HTTP on `localhost` in the demo (it never leaves the computer); everything from the backend to Azure (SQL, Blob, Speech, Foundry, Azure ML) is HTTPS/TLS.
 **Encryption at rest:** provided by the Azure services themselves (SQL Database and Storage encrypt data at rest by default). The local files on the laptop rely on the laptop's own disk protection (for example BitLocker) — **say that the laptop should have full-disk encryption.**
 
+### Which database is the app using? (and why "local" can happen)
+
+The app picks its database **only from `.env`**, never from whether a connection works (`backend/app/webapp/db.py::database_info`):
+
+| `.env` | Database |
+|---|---|
+| `DATABASE_URL` set | that URL |
+| **all four** of `AZURE_SQL_SERVER`, `AZURE_SQL_DATABASE`, `AZURE_SQL_USER`, `AZURE_SQL_PASSWORD` set (not blank) | **Azure SQL** |
+| **anything else** (one missing or blank, or none) | the **local SQLite file** `local_data/webapp.db` — visits saved there exist on that computer only |
+
+So a **firewall rule only makes Azure SQL reachable; it cannot make the app choose it.** If a laptop shows "local data" even after the firewall was opened and the server restarted, that laptop's `.env` is missing or has a blank value (`.env` is not in Git, so it must be filled in by hand on each computer).
+
+**How to see which one is in use:** the backend start-up log says `Web app database: mssql (azure_sql)` or `USING THE LOCAL SQLITE DATABASE (… these AZURE_SQL_* settings are missing or empty: …)`; and `GET /api/health` returns `"database": {"kind": "azure_sql" | "sqlite" | "custom", "reason": …}` (no server names or secrets). Setting `REQUIRE_AZURE_SQL=1` makes the server **refuse** to start on the local file, which is the safe setting for a demo laptop.
+
 ### Per-patient storage (`archive.py`)
 - Each patient has **their own container**: MRN `PAT-100248` → `patient-100248` (names are lower-case letters, digits and hyphens, max 63). The container is created the first time something is written for that patient and is tagged with the MRN.
 - Each visit has its **own folder**: `enc-<date>-<first 8 of the visit id>/` containing `audio.wav`, `final_transcript.json`, `clinical_summary.json`, `soap_note.json` and `.md`, `note_edits.json` + the AI's original `soap_note_ai.json` if edited, `signed_record.json` at signature, and `encounter.json` (who, when, status, the pipeline references, file list, the note fingerprint).

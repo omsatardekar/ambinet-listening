@@ -60,6 +60,65 @@ def _default_service() -> Any | None:
 service_factory: Callable[[], Any | None] = _default_service
 
 
+def read_json(container: str, name: str) -> Any | None:
+    """One JSON file from Azure Storage, or None when storage is not set up, the file is not there, or it cannot be read (read only: nothing is written or changed)."""
+    service = service_factory()
+    if service is None or not container or not name:
+        return None
+    try:
+        blob = service.get_container_client(container).get_blob_client(name)
+        if not blob.exists():
+            return None
+        return json.loads(blob.download_blob().readall().decode("utf-8"))
+    except Exception:                                                  # noqa: BLE001  (never log patient text; the type is enough)
+        logger.warning("Could not read %s from storage", name, exc_info=False)
+        return None
+
+
+def fetch_audio(enc: Encounter, mrn: str) -> Path | None:
+    """The recording of a visit processed on another computer: downloaded from the patient's folder (else the pipeline's audio container) into this computer's copy."""
+    service = service_factory()
+    if service is None:
+        return None
+    candidates = [(enc.archive_container or container_name(mrn), f"{enc.archive_prefix or folder_name(enc)}/audio.wav")]
+    if enc.recording_no and str(enc.recording_no).isdigit():
+        candidates.append((os.getenv("AZURE_AUDIO_CONTAINER", "").strip(), f"{int(enc.recording_no):02d}audio.wav"))
+    for container, name in candidates:
+        if not container:
+            continue
+        try:
+            blob = service.get_container_client(container).get_blob_client(name)
+            if not blob.exists():
+                continue
+            target = local_folder(enc) / "audio.wav"
+            target.write_bytes(blob.download_blob().readall())
+            return target
+        except Exception:                                              # noqa: BLE001  (never log patient content; the type is enough)
+            logger.warning("Could not download the recording from storage", exc_info=False)
+    return None
+
+
+def final_transcript(enc: Encounter, mrn: str) -> dict[str, Any] | None:
+    """The review-ready transcript of a visit that was processed on another computer: from the patient's own folder, else from the pipeline's output container."""
+    found = read_json(enc.archive_container or container_name(mrn), f"{enc.archive_prefix or folder_name(enc)}/final_transcript.json")
+    if found is None and enc.recording_no and str(enc.recording_no).isdigit():
+        pattern = os.getenv("OUTPUT_FILE_PATTERN", "").strip() or "{number:02d}final_transcript.json"
+        found = read_json(os.getenv("AZURE_STORAGE_OUTPUT_CONTAINER", "").strip(), pattern.format(number=int(enc.recording_no)))
+    return found if isinstance(found, dict) else None
+
+
+def clinical_summary(enc: Encounter, mrn: str) -> dict[str, Any] | None:
+    """The saved clinical summary (extraction, metadata, evidence) of a visit: from the extraction container, else from the patient's folder (no evidence there)."""
+    from clinical_extraction import blob_sink                    # the same container and file name the extraction service saved it under
+
+    doc = None
+    if enc.recording_no and str(enc.recording_no).isdigit():
+        doc = read_json(blob_sink.container_name(), blob_sink.blob_name(str(enc.recording_no)))
+    if not isinstance(doc, dict) or not isinstance(doc.get("extraction"), dict):
+        doc = read_json(enc.archive_container or container_name(mrn), f"{enc.archive_prefix or folder_name(enc)}/clinical_summary.json")
+    return doc if isinstance(doc, dict) and isinstance(doc.get("extraction"), dict) else None
+
+
 def local_folder(enc: Encounter) -> Path:
     path = runtime.local_dir / enc.id
     path.mkdir(parents=True, exist_ok=True)

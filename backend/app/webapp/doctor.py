@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
@@ -131,7 +132,7 @@ def encounter_view(db: Session, enc: Encounter, *, full: bool = False) -> dict[s
         "patient": {"id": p.id, "mrn": p.mrn, "name": f"{p.first_name} {p.last_name}", "age": age_of(p.dob), "sex": p.sex, "dob": p.dob.isoformat()} if p else None,
         "chief_complaint": enc.chief_complaint, "assessment_summary": enc.assessment_summary, "local_recording_id": enc.local_recording_id,
         "run_id": enc.run_id, "recording_no": enc.recording_no, "extraction_job_id": enc.extraction_job_id, "soap_job_id": enc.soap_job_id,
-        "has_audio": _audio_file(enc) is not None, "has_note": bool(enc.note_json), "edited": bool(enc.note_edits), "duration_s": enc.duration_s, "has_summary": bool(enc.extraction_job_id), "has_transcript": bool(enc.recording_no), "archive": {"status": enc.archive_status, "note": enc.archive_note, "container": enc.archive_container, "folder": enc.archive_prefix},
+        "has_audio": _audio_file(enc) is not None or (enc.archive_status == "ok" and bool(enc.recording_no)), "has_note": bool(enc.note_json), "edited": bool(enc.note_edits), "duration_s": enc.duration_s, "has_summary": bool(enc.extraction_job_id), "has_transcript": bool(enc.recording_no), "archive": {"status": enc.archive_status, "note": enc.archive_note, "container": enc.archive_container, "folder": enc.archive_prefix},
     }
     if full:
         out["run"] = _run_view(enc)
@@ -165,6 +166,44 @@ def _sync_run(db: Session, enc: Encounter) -> None:
         enc.recording_no = str(result.get("encounter_id") or "") or None
         enc.duration_s = conversation_seconds(result) or enc.duration_s
         db.commit()
+
+
+_restore_tried: dict[str, float] = {}
+
+
+def _restore_summary(db: Session, enc: Encounter) -> None:
+    """A visit processed on ANOTHER computer has its clinical summary only in Azure Storage (the job files live in that computer's extraction_data folder, which is not shared).
+    Rebuild the job here from the saved document so the summary opens everywhere. Read only towards storage; tried again at most once a minute."""
+    job_id = enc.extraction_job_id
+    if not job_id or runtime.extraction is None or time.monotonic() - _restore_tried.get(enc.id, -1e9) < 60:
+        return
+    store = runtime.extraction.store
+    if store.load(job_id) is not None:
+        return
+    _restore_tried[enc.id] = time.monotonic()
+    p = db.get(Patient, enc.patient_id)
+    doc = archive.clinical_summary(enc, p.mrn if p else "")
+    if doc is None:
+        return
+    when = str(doc.get("saved_at") or iso(enc.updated_at) or "")
+    job = {"job_id": job_id, "encounter_ref": enc.recording_no, "run_id": enc.run_id, "encounter_id": str(doc.get("encounter_id") or enc.recording_no or ""), "status": "completed_with_warnings" if doc.get("warnings") else "completed",
+           "stage_message": "Restored from storage. Draft for clinician review.", "created_at": when, "started_at": when, "finished_at": when, "warnings": doc.get("warnings") or [], "error": None,
+           "source": doc.get("source"), "saved_to": {"container": archive_container_for_summary(), "blob_name": "restored"},
+           "events": [{"sequence": 1, "status": "completed", "message": "Restored from storage", "timestamp": when}]}
+    try:
+        store.save(job)
+        store.write(job_id, "extraction_raw.json", doc["extraction"])
+        store.write(job_id, "metadata.json", doc.get("metadata") or {})
+        if isinstance(doc.get("evidence"), dict):
+            store.write(job_id, "evidence.json", doc["evidence"])
+    except Exception:                                                                   # noqa: BLE001  (the page then shows "not available" as before)
+        logger.exception("Could not restore the clinical summary of a visit")
+        _restore_tried[enc.id] = time.monotonic()
+
+
+def archive_container_for_summary() -> str:
+    from clinical_extraction import blob_sink
+    return blob_sink.container_name()
 
 
 def _background_archive(encounter_id: str, what: str) -> None:
@@ -320,6 +359,7 @@ def start_encounter(body: StartIn, request: Request, doc: Doctor, db: Db) -> dic
 def get_encounter(encounter_id: str, request: Request, doc: Doctor, db: Db) -> dict[str, Any]:
     enc = _encounter(db, doc, encounter_id)
     _sync_run(db, enc)
+    _restore_summary(db, enc)
     if enc.note_json and enc.status in ("review", "signed"):
         p = db.get(Patient, enc.patient_id)
         log_once(db, "NOTE_VIEWED", doc.id, enc.patient_id, f"{p.mrn if p else ''} · visit {enc.id[:8]} · SOAP note", request)
@@ -334,9 +374,16 @@ def get_transcript(encounter_id: str, request: Request, doc: Doctor, db: Db) -> 
         local = runtime.local_dir / enc.id / "final_transcript.json"
         if local.exists():
             result = json.loads(local.read_text(encoding="utf-8"))
+    p = db.get(Patient, enc.patient_id)
+    if result is None and enc.recording_no:                       # processed on another computer: read it back from Azure Storage and keep a local copy
+        result = archive.final_transcript(enc, p.mrn if p else "")
+        if result is not None:
+            try:
+                archive.local_folder(enc).joinpath("final_transcript.json").write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                logger.warning("Could not keep a local copy of a transcript read from storage")
     if result is None:
         problem(404, "no_transcript", "There is no transcript for this visit yet.")
-    p = db.get(Patient, enc.patient_id)
     log_once(db, "TRANSCRIPT_VIEWED", doc.id, enc.patient_id, f"{p.mrn if p else ''} · visit {enc.id[:8]} · transcript", request)
     return result
 
@@ -346,10 +393,10 @@ def get_audio(encounter_id: str, request: Request, doc: Doctor, db: Db):
     """Play the recording of a visit (when the role is allowed to and the file is on this computer)."""
     permissions.require(db, doc, "audio.view")
     enc = _encounter(db, doc, encounter_id)
-    f = _audio_file(enc)
+    p = db.get(Patient, enc.patient_id)
+    f = _audio_file(enc) or (archive.fetch_audio(enc, p.mrn if p else "") if enc.recording_no else None)       # processed on another computer: download it from storage once
     if f is None:
         problem(404, "no_audio", "The recording is not available on this computer.")
-    p = db.get(Patient, enc.patient_id)
     log_once(db, "AUDIO_PLAYED", doc.id, enc.patient_id, f"{p.mrn if p else ''} · visit {enc.id[:8]} · recording", request)
     return FileResponse(f, media_type="audio/wav")
 
