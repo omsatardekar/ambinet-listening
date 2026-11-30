@@ -70,6 +70,8 @@ type Mode = "offline" | "loading" | "unavailable" | "mic" | "waiting" | "idle" |
 
 /** While Asha talks, the microphone is muted so she never hears herself. */
 let speaking = false;
+let speakingSince = 0;
+const MAX_MUTE_MS = 6000;      // never keep the microphone muted longer than this, whatever the speech engine does
 let preferred: SpeechSynthesisVoice | null = null;
 function pickVoice(): SpeechSynthesisVoice | null {
   if (preferred) return preferred;
@@ -85,8 +87,8 @@ export function speak(text: string): void {
   const v = pickVoice();
   if (v) u.voice = v;
   u.rate = 1.02;
-  u.onstart = () => { speaking = true; };
-  u.onend = u.onerror = () => { window.setTimeout(() => { speaking = false; }, 350); };
+  u.onstart = () => { speaking = true; speakingSince = Date.now(); };
+  u.onend = u.onerror = () => { window.setTimeout(() => { speaking = false; }, 200); };
   window.speechSynthesis.speak(u);
 }
 
@@ -331,7 +333,7 @@ function VoiceAssistant({
         let outgoing = new Int16Array(0);
 
         processor.onaudioprocess = (event) => {
-          const input = speaking ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
+          const input = speaking && Date.now() - speakingSince < MAX_MUTE_MS ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
           const merged = new Float32Array(pending.length + input.length);
           merged.set(pending);
           merged.set(input, pending.length);
@@ -437,16 +439,7 @@ function VoiceAssistant({
 
   const chooseOption = (id: string) => { void fetch("/api/wake/clarify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ patient_id: id }) }); };
 
-  // "Hey Asha": answer out loud, unless a command was already spoken in the same breath.
-  const greeted = useRef(false);
-  useEffect(() => {
-    if (voice.state !== "awake") { greeted.current = false; return; }
-    if (greeted.current) return;
-    greeted.current = true;
-    const seq = voice.intent?.seq ?? 0;
-    const t = window.setTimeout(() => { if (greeted.current && (voice.intent?.seq ?? 0) === seq) speak("Yes, how can I help?"); }, 650);
-    return () => window.clearTimeout(t);
-  }, [voice.state]); // eslint-disable-line react-hooks/exhaustive-deps
+  // "Hey Asha": no spoken greeting. The microphone is muted while Asha talks, so a greeting made the first command vanish. The listening animation is the answer.
 
   // ── Derived state ──
   const audioFlowing = voice.audio_connected;

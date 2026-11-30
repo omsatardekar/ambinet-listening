@@ -117,6 +117,8 @@ _FILLER = set("""show open display view see list go to take me the a an my of pl
  it this that and or with all who what whats how many much more any some there here""".split())
 _SAME = {"remaining": "left", "remain": "left", "upcoming": "next", "calendar": "schedule", "pending": "unsigned", "dashboard": "today", "stats": "analytics", "statistics": "analytics",
          "fix": "correct", "fixes": "correct", "edits": "correct", "edit": "correct", "todo": "task", "visit": "encounter", "encounters": "encounter"}
+_SHOW_VERBS = {"show", "open", "display", "view", "see", "list"}
+_ASK_STARTS = {"how", "who", "what", "whats", "when", "read", "tell"}
 FUZZY_MIN = 0.6                    # how well the words must match (0 to 1)
 FUZZY_MARGIN = 0.12                # how much better than the runner-up with a different meaning
 
@@ -148,9 +150,17 @@ def _fuzzy(index: dict[str, dict[str, Any]], text: str) -> dict[str, Any] | None
     if not heard:
         return None
     hs = set(heard)
+    if len(hs) > 1:
+        hs -= {"today", "currently", "tonight"}          # time words add nothing when a real subject is also said ("who is waiting today")
+    said = set(re.findall(r"[a-z]+", text.lower()))
+    asked = said & _ASK_STARTS
+    wants_screen = bool(said & _SHOW_VERBS)              # "show me the patients" asks for a screen, not for a spoken answer such as "how many more patients"
     scored: list[tuple[float, str]] = []
     for phrase, meaning in index.items():
         if not _safe_for_fuzzy(meaning):
+            continue
+        first = phrase.split()[0]
+        if first in _ASK_STARTS and (wants_screen or (asked and first not in asked)):      # "who ..." must not turn into a "how many ..." answer
             continue
         words = set(content_words(phrase))
         hit = len(hs & words)

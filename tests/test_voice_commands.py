@@ -280,3 +280,13 @@ def test_aliases_join_the_phrase_list_only_when_the_model_knows_the_words():
 
 def test_a_name_is_never_guessed(index):
     assert vc.lookup(index, "show summary of raman") == {"action": "patient", "view": "summary", "patients": ["a"]}
+
+
+@pytest.mark.parametrize("said, expected", [
+    ("who is waiting for me today", {"action": "ask", "what": "waiting"}),
+    ("how many are waiting", {"action": "ask", "what": "left"}),
+    ("could you show me the patients", {"action": "go", "target": "patients"}),
+])
+def test_question_words_and_show_words_keep_the_meaning(said, expected):
+    _, idx = vc.build_directory([], lambda w: True)
+    assert vc.lookup(idx, said) == expected

@@ -161,6 +161,7 @@ class WakeWordService:
         self._dialog: dict[str, Any] | None = None             # a referral or task being created by voice, one question at a time
         self._context_patient: str | None = None               # the patient whose chart or visit is open on screen
         self._seg_audio: list[bytes] = []
+        self._seg_command = False      # this phrase was decoded with the command vocabulary
         self._index: dict[str, dict[str, Any]] = {}
         self._directory: dict[str, dict[str, Any]] = {}
         self._clarify: dict[str, Any] | None = None
@@ -252,6 +253,11 @@ class WakeWordService:
                 return self._clarify_grammar
             awake = self._state == "awake" and time.monotonic() <= self._armed_until
             return self._command_grammar if (awake and self._command_grammar and self._writer is None) else GRAMMAR
+
+    def _waiting_for_command(self) -> bool:
+        with self._lock:
+            return (self._state == "awake" and time.monotonic() <= self._armed_until and self._writer is None and self._dialog is None
+                    and self._clarify is None and bool(self._command_grammar))
 
     def _recognizer_for(self, grammar: str | None) -> Any:
         recognizer = self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE, grammar) if grammar else self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
@@ -462,6 +468,7 @@ class WakeWordService:
                 return
             self._in_speech = True
             # A fresh recognizer per phrase (~0.3 ms) keeps its word timings relative to this phrase.
+            self._seg_command = self._waiting_for_command()
             self._recognizer = self._new_recognizer()
             preroll = list(self._ring)[-(PRE_ROLL_FRAMES + 1):-1]
             self._seg_offset = preroll[0][0] if preroll else start_frame
@@ -498,6 +505,8 @@ class WakeWordService:
             return
         logger.info("Heard %r (decoded in %.0f ms)", result.get("text", ""), (time.monotonic() - started) * 1000)
         tokens = tokens_from_result(result, self._seg_offset)
+        if self._seg_command and self._free_command(tokens):
+            return
         # "start" / "stop" and "recording" can fall into two phrases when the speaker pauses between them: join them.
         carry, self._carry = self._carry, None
         if carry and tokens and tokens[0].word in RECORD_WORDS and 0 <= tokens[0].start - carry[-1].end <= JOIN_GAP_SECONDS * SAMPLE_RATE:
@@ -512,6 +521,33 @@ class WakeWordService:
                 self._redecode_command(tokens[wake].end - self._seg_offset)
                 return
         self._handle_tokens(tokens)
+
+    def _free_command(self, tokens: list[Token]) -> bool:
+        """After "Hey Asha" the strict phrase list is used first. When it gave nothing usable (a partial phrase, another wording, a word it was not
+        listening for), decode the same audio again without the list and let the flexible matching decide. True when a command was found and carried out."""
+        text = " ".join(t.word for t in tokens)
+        if find_command(tokens, "start") >= 0 or voice_commands.lookup(self._index, text) is not None:
+            return False
+        try:
+            recognizer = self._recognizer_for(None)
+            for frame in self._seg_audio:
+                recognizer.AcceptWaveform(self._gain(frame))
+            free = json.loads(recognizer.FinalResult()).get("text", "").replace("[unk]", " ").strip()
+        except Exception:
+            logger.exception("Second listening pass failed")
+            return False
+        logger.info("Heard again without the phrase list: %r", free)
+        words = free.split()
+        while len(words) >= 2 and words[0] in HEY_WORDS and words[1] in ASHA_WORDS:       # "hey asha show appointments" said in one go
+            words = words[2:]
+        free = " ".join(words)
+        if not free or voice_commands.lookup(self._index, free) is None:
+            return False
+        with self._lock:
+            self._heard, self._heard_at = free, time.monotonic()
+        self._emit("heard")
+        self._dispatch(free)
+        return True
 
     def _gain(self, frame: bytes) -> bytes:
         gain = min(8.0, max(1.0, 0.06 / max(self._speech_rms, 1e-4)))
