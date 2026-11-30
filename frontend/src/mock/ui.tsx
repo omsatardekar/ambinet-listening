@@ -175,7 +175,13 @@ export function Shell({ role, items, active, title, crumbs, user, ambient, ambie
   role: string; items: NavItem[]; active: string; title: string; crumbs?: string[]; user: { name: string; sub: string }; ambient?: AmbientState; ambientLabel?: string; ambientSub?: string; onSignOut?: () => void; onNav?: (id: string) => void; search?: boolean; searchNode?: ReactNode; topRight?: ReactNode; children: ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(() => { try { return localStorage.getItem("menuCollapsed") === "1"; } catch { return false; } });
-  const toggle = () => setCollapsed((c) => { const next = !c; try { localStorage.setItem("menuCollapsed", next ? "1" : "0"); } catch { /* remembered only when the browser allows */ } return next; });
+  const fold = (next: boolean) => { try { localStorage.setItem("menuCollapsed", next ? "1" : "0"); } catch { /* remembered only when the browser allows */ } return next; };
+  const toggle = () => setCollapsed((c) => fold(!c));
+  useEffect(() => {                                                       // "close menu" / "open menu" by voice
+    const on = (e: Event) => setCollapsed(fold(Boolean((e as CustomEvent<{ collapsed: boolean }>).detail?.collapsed)));
+    window.addEventListener("asha-menu", on);
+    return () => window.removeEventListener("asha-menu", on);
+  }, []);
   return (
     <div className="flex min-h-screen">
       <aside className={cn("sticky top-0 hidden h-screen shrink-0 flex-col bg-navy-900 py-5 text-slate-300 transition-[width] duration-200 lg:flex", collapsed ? "w-[76px] px-3" : "w-[252px] px-4")}>

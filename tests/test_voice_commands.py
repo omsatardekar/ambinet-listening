@@ -290,3 +290,144 @@ def test_a_name_is_never_guessed(index):
 def test_question_words_and_show_words_keep_the_meaning(said, expected):
     _, idx = vc.build_directory([], lambda w: True)
     assert vc.lookup(idx, said) == expected
+
+
+@pytest.mark.parametrize("said, do", [("start listening", "on"), ("keep listening", "on"), ("hey asha start listening", "on"), ("stop listening", "off"),
+                                      ("go to sleep", "off"), ("hey asha stop listening", "off")])
+def test_listening_session_phrases(index, said, do):
+    assert vc.lookup(index, said) == {"action": "session", "do": do}
+
+
+def test_listening_session_is_never_guessed(index):
+    for said in ("listening", "listen to me", "sleep", "start", "session"):
+        assert (vc.lookup(index, said) or {}).get("action") != "session"
+
+
+@pytest.mark.parametrize("said, do", [("play recording", "play"), ("play the last recording", "play"), ("delete recording", "delete"), ("remove recording", "delete"),
+                                      ("hey asha remove the recording", "delete"), ("discard recording", "delete"), ("cancel recording", "cancel")])
+def test_recording_commands(index, said, do):
+    assert vc.lookup(index, said) == {"action": "recording", "do": do}
+
+
+def test_recording_commands_are_never_guessed(index):
+    for said in ("recording", "play", "delete", "remove", "play something", "please delete the whole thing"):
+        assert (vc.lookup(index, said) or {}).get("action") != "recording"
+
+
+# ------------------------------------------------------------------ a patient's visits: history, the latest one, and one on a given day
+VISITS = [
+    {"id": "a", "name": "Priya Raman", "first": "Priya", "last": "Raman", "mrn": "PAT-100003", "detail": "34 F",
+     "visits": [{"id": "va1", "date": "2026-11-30"}, {"id": "va2", "date": "2026-11-12"}]},
+    {"id": "b", "name": "Priya Nair", "first": "Priya", "last": "Nair", "mrn": "PAT-100004", "detail": "51 F", "visits": [{"id": "vb1", "date": "2026-11-30"}]},
+    {"id": "c", "name": "Tom Okafor", "first": "Tom", "last": "Okafor", "mrn": "PAT-100009", "detail": "60 M", "visits": []},
+]
+
+
+@pytest.fixture()
+def visit_index():
+    return vc.build_directory(VISITS, lambda w: True)[1]
+
+
+@pytest.mark.parametrize("said, view", [
+    ("open encounter history of raman", "history"), ("show encounter history of tom okafor", "history"), ("show visit history of okafor", "history"), ("show encounters of tom", "history"),
+    ("show latest encounter of okafor", "latest"), ("open latest encounter of tom okafor", "latest"), ("show last encounter of raman", "latest"), ("open latest visit of okafor", "latest"),
+    ("show latest encounter of patient one zero zero zero zero nine", "latest"),
+])
+def test_a_patients_history_and_latest_visit_by_name_or_number(visit_index, said, view):
+    got = vc.lookup(visit_index, said)
+    assert got["action"] == "patient" and got["view"] == view and got["patients"]
+
+
+def test_a_visit_on_a_given_day(visit_index):
+    got = vc.lookup(visit_index, "show encounter of okafor on thirtieth november")
+    assert got is None                                                    # Tom has no visit that day: nothing can match
+    got = vc.lookup(visit_index, "show encounter of raman on thirtieth november")
+    assert got["view"] == "visit" and got["patients"] == ["a"] and got["visits"]["a"] == {"id": "va1", "when": "30 November", "date": "2026-11-30"}
+    assert vc.lookup(visit_index, "open encounter of priya raman on november twelfth")["visits"]["a"]["id"] == "va2"
+    assert vc.lookup(visit_index, "open encounter of raman on twelfth november")["visits"]["a"]["id"] == "va2"
+    assert vc.lookup(visit_index, "show encounter of patient one zero zero zero zero three on thirty november")["visits"]["a"]["id"] == "va1"
+
+
+def test_two_patients_with_a_visit_on_the_same_day_are_asked_which(visit_index):
+    got = vc.lookup(visit_index, "show encounter of priya on thirtieth november")
+    assert got["patients"] == ["a", "b"] and set(got["visits"]) == {"a", "b"}
+
+
+def test_today_and_yesterday_are_understood(visit_index):
+    from datetime import date, timedelta
+    today = date.today()
+    entries = [{**VISITS[0], "visits": [{"id": "x1", "date": today.isoformat()}, {"id": "x2", "date": (today - timedelta(days=1)).isoformat()}]}]
+    index = vc.build_directory(entries, lambda w: True)[1]
+    assert vc.lookup(index, "show encounter of raman today")["visits"]["a"]["id"] == "x1"
+    assert vc.lookup(index, "show encounter of raman yesterday")["visits"]["a"]["id"] == "x2"
+
+
+def test_visit_phrases_are_never_guessed(visit_index):
+    for said in ("show encounter of raman", "show encounter of raman on the fifth", "open encounter history", "show latest encounter", "show latest encounter of nobody",
+                 "encounter of raman on thirtieth november please"):
+        assert (vc.lookup(visit_index, said) or {}).get("view") not in ("visit", "latest", "history")
+
+
+def test_the_dated_phrases_stay_within_the_limit():
+    many = [{"id": f"p{i}", "name": f"A{i} Raman", "first": f"a{i}", "last": "raman", "mrn": f"PAT-{100000 + i}", "detail": "",
+             "visits": [{"id": f"v{i}{k}", "date": f"2026-11-{k + 1:02d}"} for k in range(3)]} for i in range(80)]
+    index = vc.build_directory(many, lambda w: True)[1]
+    assert sum(1 for m in index.values() if m.get("view") == "visit") <= vc.MAX_DATED_PHRASES
+    assert "start visit with a3 raman" in index                            # the rest of the list is untouched
+
+
+@pytest.mark.parametrize("said, month_day", [
+    ("show encounter on thirty november", (11, 30)), ("show encounter of raman on november thirtieth", (11, 30)), ("on twenty november", (11, 20)),
+    ("open encounter on twenty first of november", (11, 21)), ("on twelve november", (11, 12)), ("on the first of december", (12, 1)), ("show encounter on march second", (3, 2)),
+    ("show encounter of rum and on november thirtieth", (11, 30)),
+])
+def test_the_day_said_in_free_speech_is_read(said, month_day):
+    assert vc.heard_day(said) == month_day
+
+
+@pytest.mark.parametrize("said", ["show encounter of raman", "show encounter today", "on the november", "twenty five fifty", "on thirty something"])
+def test_no_day_when_none_was_said(said):
+    assert vc.heard_day(said) is None
+
+
+@pytest.mark.parametrize("said, do", [
+    ("scroll down", "down"), ("scroll", "down"), ("page down", "down"), ("scroll down please", "down"), ("scroll up", "up"), ("page up", "up"),
+    ("keep scrolling", "keep"), ("continue scrolling", "keep"), ("scroll slowly", "keep"), ("start scrolling", "keep"), ("hey asha keep scrolling", "keep"),
+    ("stop scrolling", "stop"), ("stop scroll", "stop"), ("scroll to the top", "top"), ("go to the bottom", "bottom"), ("end of the page", "bottom"),
+])
+def test_scroll_commands(index, said, do):
+    assert vc.lookup(index, said) == {"action": "scroll", "do": do}
+
+
+def test_scroll_words_do_not_change_other_commands(index):
+    assert vc.lookup(index, "show summary") == {"action": "ui", "do": "tab", "tab": "summary"}
+    assert vc.lookup(index, "go back") == {"action": "go", "target": "back"}
+    assert vc.lookup(index, "stop listening") == {"action": "session", "do": "off"}
+    assert vc.lookup(index, "show my patients") == {"action": "go", "target": "patients"}
+
+
+@pytest.mark.parametrize("said, meaning", [
+    ("the stop listening", {"action": "session", "do": "off"}), ("um scroll down", {"action": "scroll", "do": "down"}), ("show appointments please", {"action": "go", "target": "appointments"}),
+    ("hey asha the keep scrolling", {"action": "scroll", "do": "keep"}), ("so open corrections now", {"action": "ui", "do": "suggestions"}),
+])
+def test_stray_filler_words_around_a_command_are_ignored(index, said, meaning):
+    assert vc.lookup(index, said) == meaning
+
+
+def test_only_filler_is_not_a_command(index):
+    for said in ("the", "please", "um", "the a an"):
+        assert vc.lookup(index, said) is None
+
+
+@pytest.mark.parametrize("said, do", [
+    ("close menu", "close"), ("collapse menu", "close"), ("collapse the menu", "close"), ("hide menu", "close"), ("close the sidebar", "close"), ("close menu please", "close"),
+    ("open menu", "open"), ("expand menu", "open"), ("show menu", "open"), ("open the menu", "open"), ("expand the sidebar", "open"), ("hey asha open menu", "open"),
+])
+def test_menu_commands(index, said, do):
+    assert vc.lookup(index, said) == {"action": "menu", "do": do}
+
+
+def test_menu_words_alone_or_with_a_patient_do_nothing_surprising(index):
+    assert vc.lookup(index, "menu") == {"action": "menu", "do": "open"}    # a bare "menu" shows it (the harmless direction); closing needs close / hide / collapse
+    assert vc.lookup(index, "open raman")["action"] == "patient"           # "open ..." still opens a patient
+    assert vc.lookup(index, "show my patients") == {"action": "go", "target": "patients"}

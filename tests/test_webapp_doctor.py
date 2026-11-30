@@ -470,6 +470,21 @@ def test_voice_directory_lists_only_my_patients(env, monkeypatch):
     assert [(e["name"], e["mrn"]) for e in got["e"]] == [("Priya Raman", "PAT-100001")]
 
 
+def test_voice_directory_carries_the_days_of_the_newest_visits(env, monkeypatch):
+    got = {}
+    monkeypatch.setattr(runtime, "voice", SimpleNamespace(set_directory=lambda entries: got.setdefault("e", entries), audio_path=lambda _: None))
+    pid, _ = make_patient(env)
+    d1, d2 = uid(env), uid(env, "doc2@clinic.org")
+    with env.factory() as s:
+        for i, (doctor, status) in enumerate([(d1, "signed"), (d1, "signed"), (d1, "review"), (d1, "signed"), (d1, "cancelled"), (d2, "review")]):
+            s.add(Encounter(patient_id=pid, doctor_id=doctor, status=status, started_at=utcnow() - timedelta(days=i)))
+        s.commit()
+    assert login(env).post("/api/doctor/voice/directory").status_code == 200
+    visits = got["e"][0]["visits"]
+    assert len(visits) == 3 and all(set(v) == {"id", "date"} for v in visits)          # the three newest of mine; cancelled and other doctors' drafts are not offered
+    assert visits[0]["date"] >= visits[1]["date"] >= visits[2]["date"]
+
+
 def test_new_columns_are_added_to_an_existing_table():
     from sqlalchemy import inspect, text
     from backend.app.webapp.db import init_db

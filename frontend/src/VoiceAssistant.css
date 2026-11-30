@@ -209,3 +209,63 @@
 .va-input { width: 100%; padding: 10px 14px; border-radius: 14px; background: rgba(255, 255, 255, 0.08); color: #fff; border: 1px solid rgba(255, 255, 255, 0.22); font-size: 14px; }
 .va-input::placeholder { color: rgba(255, 255, 255, 0.5); }
 .va-input:focus { outline: 2px solid rgba(34, 211, 238, 0.7); outline-offset: 1px; }
+
+/* ── "Asha is listening" pill (listening session): draggable, shows the time left and the way to stop ───────────── */
+.va-session {
+  --va-ink: #f1f5ff;
+  --va-muted: #a3b2d1;
+  --va-aqua: #22d3ee;
+  --va-mint: #34d399;
+  --va-iris: #8b5cf6;
+  position: fixed; right: 20px; bottom: 76px; z-index: 61;
+  display: flex; align-items: center; gap: 12px;
+  max-width: min(360px, calc(100vw - 24px)); padding: 10px 12px 12px 14px; overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 18px;
+  background: rgba(12, 16, 34, 0.82); backdrop-filter: blur(16px) saturate(1.2); -webkit-backdrop-filter: blur(16px) saturate(1.2);
+  color: var(--va-ink); font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  box-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 34px -10px rgba(34, 211, 238, 0.55);
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  animation: va-session-in 0.28s ease-out;
+}
+.va-session:active { cursor: grabbing; }
+.va-session:focus-visible { outline: 2px solid var(--va-aqua); outline-offset: 2px; }
+.va-session-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.va-session-text strong { font-size: 13px; font-weight: 700; letter-spacing: 0.01em; }
+.va-session-text span { font-size: 11.5px; color: var(--va-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 210px; }
+.va-session-time { font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 700; color: var(--va-aqua); padding: 3px 8px; border-radius: 999px; background: rgba(34, 211, 238, 0.12); }
+.va-session-stop {
+  width: 24px; height: 24px; flex: none; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.1); color: var(--va-ink); font-size: 16px; line-height: 1; cursor: pointer; transition: background 0.2s;
+}
+.va-session-stop:hover { background: rgba(244, 114, 182, 0.45); }
+.va-session-left { position: absolute; left: 0; bottom: 0; height: 3px; background: linear-gradient(90deg, var(--va-aqua), var(--va-iris)); transition: width 0.3s linear; }
+
+/* the small live wave */
+.va-bars { display: inline-flex; align-items: center; gap: 3px; height: 22px; flex: none; }
+.va-bars i {
+  display: block; width: 3px; height: 100%; border-radius: 3px; transform-origin: center; transform: scaleY(0.3);
+  background: linear-gradient(180deg, var(--va-aqua), var(--va-iris)); animation: va-bar 1.1s ease-in-out infinite;
+}
+.va-bars i:nth-child(2) { animation-delay: 0.12s; }
+.va-bars i:nth-child(3) { animation-delay: 0.24s; }
+.va-bars i:nth-child(4) { animation-delay: 0.36s; }
+.va-bars i:nth-child(5) { animation-delay: 0.48s; }
+
+.va-session-paused { box-shadow: 0 18px 44px -14px rgba(0, 0, 0, 0.7), 0 0 28px -12px rgba(244, 114, 182, 0.5); }
+.va-session-paused .va-bars i { animation-play-state: paused; transform: scaleY(0.3); background: #64748b; }
+
+@keyframes va-bar { 0%, 100% { transform: scaleY(0.25); } 50% { transform: scaleY(1); } }
+@keyframes va-session-in { from { opacity: 0; transform: translateY(10px) scale(0.96); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  .va-session, .va-bars i { animation: none; }
+  .va-bars i { transform: scaleY(0.7); }
+}
+
+/* a short message ("There is no recording to play.") */
+.va-notice {
+  position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 62;
+  max-width: calc(100vw - 32px); padding: 11px 18px; border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(12, 16, 34, 0.9); color: #f1f5ff;
+  font: 600 13px Inter, ui-sans-serif, system-ui, sans-serif; box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.7);
+  animation: va-session-in 0.25s ease-out;
+}

@@ -8,6 +8,7 @@ import { useToast } from "../components";
 import { Avatar, Shell, type AmbientState, type NavItem } from "../../mock/ui";
 import type { Chart, Dashboard, EncounterBrief, MyPatient, Today } from "./types";
 import { dayRange, fmtTime, localDateKey } from "../lib";
+import { scrollPage, startAutoScroll, stopAutoScroll } from "./pageScroll";
 
 const ITEMS: (NavItem & { path: string })[] = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard, path: "/doctor" },
@@ -67,10 +68,13 @@ function useCounts(): Counts {
 }
 
 const COMMANDS: { title: string; items: string[] }[] = [
-  { title: "Record", items: ["start recording", "stop recording"] },
-  { title: "Move around", items: ["show appointments", "show my patients", "show notes", "show referrals", "show tasks", "show history", "show analytics", "show active encounter", "go back"] },
-  { title: "Patients and visits", items: ["next patient", "open patient number two", "show summary of Raman", "show history of Raman", "open Raman", "start visit with Raman"] },
+  { title: "Record", items: ["start recording", "stop recording", "cancel recording", "play recording", "delete recording"] },
+  { title: "Hands-free", items: ["Hey Asha, start listening", "stop listening"] },
+  { title: "Move around", items: ["show appointments", "show my patients", "show notes", "show referrals", "show tasks", "show history", "show analytics", "show active encounter", "go back", "close menu", "open menu"] },
+  { title: "Patients and visits", items: ["next patient", "open patient number two", "show summary of Raman", "open Raman", "start visit with Raman"] },
+  { title: "A patient's visits", items: ["open encounter history of Raman", "show latest encounter of Raman", "show encounter of Raman on 30 November", "show latest encounter of patient one zero zero zero zero three"] },
   { title: "Inside a visit", items: ["show transcript", "show summary", "show SOAP note", "open suggested corrections", "apply suggestion one", "skip suggestion two", "apply all corrections"] },
+  { title: "Scroll", items: ["scroll down", "scroll up", "keep scrolling", "stop scrolling", "scroll to the top", "scroll to the bottom"] },
   { title: "Ask Asha", items: ["who is waiting", "how many patients are left", "read my queue", "what is the next appointment"] },
   { title: "Create", items: ["create a referral for Raman", "create a referral (patient open)", "add a task", "add a task for Raman", "confirm", "cancel"] },
 ];
@@ -106,7 +110,7 @@ function VoiceHelp() {
               </div>
             ))}
           </div>
-          <p className="mt-4 rounded-xl bg-slate-50 px-3 py-2.5 text-[12px] leading-relaxed text-ink-muted">Patients are named by first or last name, or by their ID said digit by digit. If two patients share a name, Asha asks which one. When she asks a question you can also tap or type the answer.</p>
+          <p className="mt-4 rounded-xl bg-slate-50 px-3 py-2.5 text-[12px] leading-relaxed text-ink-muted">Patients are named by first or last name, or by their ID said digit by digit. If two patients share a name, Asha asks which one. When she asks a question you can also tap or type the answer. After “Hey Asha, start listening” you can give one command after another without saying “Hey Asha”; she pauses while you record, and switches off after two quiet minutes or when you say “stop listening”.</p>
         </div>
       )}
     </div>
@@ -183,7 +187,27 @@ export function DoctorFrame() {
 
   const say = useCallback((text: string) => { toast(text); speak(text); }, [toast]);
 
-  const openPatient = useCallback(async (id: string, view: string, label: string) => {
+  const openPatient = useCallback(async (id: string, view: string, label: string, extra?: { visitId?: string; when?: string }) => {
+    if (view === "visit" && extra?.visitId) {                        // "show encounter of Raman on 30 November": that visit, with its date said back
+      say(`Showing the visit of ${label}${extra.when ? ` on ${extra.when}` : ""}`);
+      navigate(`/doctor/visit/${extra.visitId}`);
+      return;
+    }
+    if (view === "latest") {                                          // "show latest encounter of Raman": the newest visit, open or signed
+      try {
+        const chart = await api<Chart>(`/api/doctor/patients/${id}`);
+        const newest = [chart.open_encounter, ...chart.history].filter((v): v is NonNullable<typeof v> => Boolean(v)).sort((a, b) => b.started_at.localeCompare(a.started_at))[0];
+        if (newest) {
+          const day = new Date(newest.started_at.endsWith("Z") ? newest.started_at : `${newest.started_at}Z`);
+          say(`Showing the latest visit of ${label}, ${day.toLocaleDateString(undefined, { day: "numeric", month: "long" })}`);
+          navigate(`/doctor/visit/${newest.id}`);
+          return;
+        }
+        say(`${label} has no visits yet`);
+      } catch { /* the chart page shows the problem */ }
+      navigate(`/doctor/patients/${id}`);
+      return;
+    }
     if (view === "start_visit") {
       try { const e = await api<{ id: string }>("/api/doctor/encounters", { body: { patient_id: id } }); say(`Visit opened for ${label}`); navigate(`/doctor/visit/${e.id}`); }
       catch (err) { say(err instanceof Error ? err.message : "The visit could not be opened."); }
@@ -225,14 +249,17 @@ export function DoctorFrame() {
     } catch { say("I could not read your day."); }
   }, [say]);
 
+  useEffect(() => { stopAutoScroll(); return stopAutoScroll; }, [pathname]);       // a steady scroll belongs to the page it was started on
+
   const onIntent = useCallback(async (i: VoiceIntent) => {
+    if (i.action !== "scroll") stopAutoScroll();                                   // any other command ends a steady scroll
     if (i.action === "go") {
       const to: Record<string, string> = { appointments: "/doctor/appointments", today: "/doctor", patients: "/doctor/patients", notes: "/doctor/notes", referrals: "/doctor/referrals", tasks: "/doctor/tasks", history: "/doctor/history", analytics: "/doctor/analytics", active: "/doctor/active" };
       const names: Record<string, string> = { today: "your day", notes: "notes to sign", patients: "your patients", appointments: "your appointments", referrals: "your referrals", tasks: "your tasks", history: "encounter history", analytics: "your analytics", active: "the active encounter" };
       if (i.target === "back") navigate(-1);
       else if (i.target !== "stay") { say(`Showing ${names[i.target]}`); navigate(to[i.target]); }
     } else if (i.action === "patient") {
-      await openPatient(i.patient_id, i.view, i.label);
+      await openPatient(i.patient_id, i.view, i.label, { visitId: i.visit_id, when: i.when });
     } else if (i.action === "ui") {
       window.dispatchEvent(new CustomEvent<AshaUi>("asha-ui", { detail: { do: i.do, tab: i.tab, n: i.n } }));
     } else if (i.action === "ask") {
@@ -249,6 +276,16 @@ export function DoctorFrame() {
       const q = new URLSearchParams({ new: "1", title: i.title });
       if (i.patient_id && i.label) { q.set("patient", i.patient_id); q.set("pname", i.label); }
       navigate(`/doctor/tasks?${q.toString()}`);
+    } else if (i.action === "menu") {
+      window.dispatchEvent(new CustomEvent("asha-menu", { detail: { collapsed: i.do === "close" } }));          // the menu on the left listens (mock/ui.tsx, Shell)
+    } else if (i.action === "scroll") {
+      if (i.do === "keep") {
+        startAutoScroll((why) => { if (why === "end") toast("End of the page"); });
+        toast("Scrolling slowly. Say “stop scrolling” or touch the page to stop.");
+      } else if (i.do === "stop") stopAutoScroll();
+      else scrollPage(i.do);
+    } else if (i.action === "recording") {
+      return;                                          // "play / delete recording" are carried out by the voice assistant itself
     } else {
       const { start, end } = dayRange(localDateKey(new Date()));
       try {
@@ -259,7 +296,7 @@ export function DoctorFrame() {
         await openPatient(target.patient.id, i.action === "next_patient" || target.status === "checked_in" || target.status === "in_room" ? "start_visit" : "chart", target.patient.name);
       } catch { say("Your day could not be loaded."); }
     }
-  }, [navigate, openPatient, say, answer]);
+  }, [navigate, openPatient, say, answer, toast]);
 
   const ctx = useMemo<Frame>(() => ({ setMeta, voice, clip, clearClip: () => setClip(null), say, setContextPatient }), [voice, clip, say, setContextPatient]);
   if (!user) return null;
@@ -281,7 +318,7 @@ export function DoctorFrame() {
         onNav={(id) => navigate(ITEMS.find((i) => i.id === id)!.path)} onSignOut={() => void logout().then(() => navigate("/login", { replace: true }))}>
         <Outlet />
       </Shell>
-      <VoiceAssistant backendOnline={online} onStatusChange={setVoice} onClipSaved={setClip} onIntent={(i) => void onIntent(i)} />
+      <VoiceAssistant backendOnline={online} onStatusChange={setVoice} onClipSaved={setClip} onIntent={(i) => void onIntent(i)} onClipDeleted={(id) => setClip((c) => (c && c.session_id === id ? null : c))} />
       {toastNode}
     </FrameCtx.Provider>
   );

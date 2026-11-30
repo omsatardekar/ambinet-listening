@@ -10,7 +10,7 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
@@ -652,9 +652,31 @@ def voice_directory(doc: Doctor, db: Db) -> dict[str, int]:
                                                                                     Appointment.scheduled_at >= now - timedelta(hours=12), Appointment.scheduled_at < now + timedelta(days=3)))}
     patients = list(db.scalars(select(Patient).join(PatientDoctorAccess, PatientDoctorAccess.patient_id == Patient.id).where(PatientDoctorAccess.doctor_id == doc.id, Patient.is_active.__eq__(True))))
     patients.sort(key=lambda p: (p.id not in soon, soon.get(p.id) or now, p.last_name))
-    entries = [{"id": p.id, "name": f"{p.first_name} {p.last_name}", "first": p.first_name, "last": p.last_name, "mrn": p.mrn, "detail": f"{age_of(p.dob)} {SEX_SHORT.get(p.sex, '')}".strip()} for p in patients]
+    visits = _visit_days(db, doc, patients[:60])
+    entries = [{"id": p.id, "name": f"{p.first_name} {p.last_name}", "first": p.first_name, "last": p.last_name, "mrn": p.mrn, "detail": f"{age_of(p.dob)} {SEX_SHORT.get(p.sex, '')}".strip(),
+                "visits": visits.get(p.id, [])} for p in patients]
     runtime.voice.set_directory(entries)
     return {"patients": min(len(entries), 60)}
 
 
 SEX_SHORT = {"female": "F", "male": "M"}
+
+
+def _visit_days(db: Session, doc: User, patients: list[Patient]) -> dict[str, list[dict[str, str]]]:
+    """The three newest visits of each patient that this doctor may open, with the local day each took place ("show encounter of Raman on 30 November").
+    Same reach as the chart: the doctor's own visits, and other doctors' signed visits (all for the main doctor, the last two for shared access)."""
+    if not patients:
+        return {}
+    ids = [p.id for p in patients]
+    access = {a.patient_id: a.access_type for a in db.scalars(select(PatientDoctorAccess).where(PatientDoctorAccess.doctor_id == doc.id, PatientDoctorAccess.patient_id.in_(ids)))}
+    rows = db.scalars(select(Encounter).where(Encounter.patient_id.in_(ids), Encounter.status.in_(("signed", "review")), Encounter.doctor_id.is_not(None)).order_by(Encounter.started_at.desc()))
+    by_patient: dict[str, list[Encounter]] = {}
+    for e in rows:
+        by_patient.setdefault(e.patient_id, []).append(e)
+    out: dict[str, list[dict[str, str]]] = {}
+    for pid, encs in by_patient.items():
+        mine = [e for e in encs if e.doctor_id == doc.id]
+        others = [e for e in encs if e.doctor_id != doc.id and e.status == "signed"]
+        reach = sorted(mine + (others if access.get(pid) == "primary" else others[:2]), key=lambda e: e.started_at, reverse=True)[:3]
+        out[pid] = [{"id": e.id, "date": e.started_at.replace(tzinfo=timezone.utc).astimezone().date().isoformat()} for e in reach]
+    return out

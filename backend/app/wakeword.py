@@ -54,6 +54,7 @@ SILENCE_WARNING_SECONDS = 5.0
 END_SILENCE_SECONDS = 0.30         # pause that closes a phrase and triggers decoding
 MAX_PHRASE_SECONDS = 12.0          # force a decode during long speech
 MIN_SPEECH_FRAMES = 3              # ignore clicks shorter than ~100 ms
+SESSION_IDLE_SECONDS = 120.0       # a listening session ends by itself after this long without a command
 CLARIFY_SECONDS = 15.0             # how long Asha waits for the answer to "which patient?"
 JOIN_GAP_SECONDS = 2.0             # "start" ... "recording" said as two phrases are joined if this close
 PRE_ROLL_FRAMES = 10               # audio fed to the recognizer before the detected onset
@@ -74,8 +75,10 @@ ASHA_WORDS = ("asha", "asia", "ashe", "ash", "asher")  # all present in the en-i
 RECORD_WORDS = {"recording", "record"}
 GRAMMAR = json.dumps(
     [f"{hey} {asha}" for hey in HEY_WORDS for asha in ASHA_WORDS]
-    + ["start recording", "stop recording"]
-    + [f"hey {asha} {verb} recording" for asha in ASHA_WORDS for verb in ("start", "stop")]
+    + ["start recording", "stop recording", "cancel recording", "discard recording"]
+    + [f"hey {asha} {verb} recording" for asha in ASHA_WORDS for verb in ("start", "stop", "cancel", "discard")]
+    # "Hey Asha, start listening" / "stop listening" in one breath: without these the closest phrase on the list ("start recording") would win
+    + [f"hey {asha} {verb} listening" for asha in ASHA_WORDS for verb in ("start", "keep", "continue", "stop", "pause")]
     + ["[unk]"]
 )
 
@@ -162,9 +165,13 @@ class WakeWordService:
         self._context_patient: str | None = None               # the patient whose chart or visit is open on screen
         self._seg_audio: list[bytes] = []
         self._seg_command = False      # this phrase was decoded with the command vocabulary
+        self._tokens_now: list[Token] = []   # the words of the phrase being acted on (with their positions)
         self._index: dict[str, dict[str, Any]] = {}
         self._directory: dict[str, dict[str, Any]] = {}
         self._clarify: dict[str, Any] | None = None
+        self._session_on = False            # "Hey Asha, start listening": commands need no "Hey Asha" until "stop listening", a quiet spell, or a recording starts
+        self._session_paused = False        # a recording is running: the session waits and resumes when it stops
+        self._session_until = 0.0
         self._intent_seq = 0
         self._last_intent: dict[str, Any] | None = None
         self._lock = threading.RLock()
@@ -251,13 +258,13 @@ class WakeWordService:
                 return self._dialog["grammar"]               # None = free speech (the reason, the task text)
             if self._clarify is not None and self._clarify_grammar:
                 return self._clarify_grammar
-            awake = self._state == "awake" and time.monotonic() <= self._armed_until
+            awake = (self._state == "awake" and time.monotonic() <= self._armed_until) or (self._session_on and not self._session_paused)
             return self._command_grammar if (awake and self._command_grammar and self._writer is None) else GRAMMAR
 
     def _waiting_for_command(self) -> bool:
         with self._lock:
-            return (self._state == "awake" and time.monotonic() <= self._armed_until and self._writer is None and self._dialog is None
-                    and self._clarify is None and bool(self._command_grammar))
+            window = (self._state == "awake" and time.monotonic() <= self._armed_until) or (self._session_on and not self._session_paused)
+            return window and self._writer is None and self._dialog is None and self._clarify is None and bool(self._command_grammar)
 
     def _recognizer_for(self, grammar: str | None) -> Any:
         recognizer = self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE, grammar) if grammar else self._vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
@@ -315,6 +322,8 @@ class WakeWordService:
                 "heard": self._heard,
                 "heard_age": round(now - self._heard_at, 1) if self._heard_at else None,
                 "intent": self._last_intent,
+                "session": {"on": self._session_on, "paused": self._session_on and self._session_paused, "idle_total": SESSION_IDLE_SECONDS,
+                            "left": round(max(0.0, self._session_until - now), 1) if (self._session_on and not self._session_paused) else (SESSION_IDLE_SECONDS if self._session_on else 0.0)},
                 "clarify": self._clarify_public(),
                 "dialog": self._dialog_public(),
                 "recordings": list(self._recordings),
@@ -351,6 +360,8 @@ class WakeWordService:
                             first_frame = frame_start
                         writer.writeframesraw(frame_bytes)
             self._writer = writer
+            if self._session_on:
+                self._session_paused = True          # the conversation is being recorded: no commands until it stops
             self._session_id = session_id
             self._session_started_at = started.isoformat(timespec="seconds")
             self._session_started_mono = time.monotonic()
@@ -375,6 +386,9 @@ class WakeWordService:
             self._state = "listening"
             self._armed_until = 0.0
             self._stop_cut = None
+            if self._session_on and self._session_paused:        # listening resumes with a fresh quiet-time allowance
+                self._session_paused = False
+                self._session_until = time.monotonic() + SESSION_IDLE_SECONDS
             path = self._path_for(session_id)
             if cut_at_frame is not None:
                 _truncate_wav(path, max(0, cut_at_frame - self._session_start_frame))
@@ -526,15 +540,10 @@ class WakeWordService:
         """After "Hey Asha" the strict phrase list is used first. When it gave nothing usable (a partial phrase, another wording, a word it was not
         listening for), decode the same audio again without the list and let the flexible matching decide. True when a command was found and carried out."""
         text = " ".join(t.word for t in tokens)
-        if find_command(tokens, "start") >= 0 or voice_commands.lookup(self._index, text) is not None:
-            return False
-        try:
-            recognizer = self._recognizer_for(None)
-            for frame in self._seg_audio:
-                recognizer.AcceptWaveform(self._gain(frame))
-            free = json.loads(recognizer.FinalResult()).get("text", "").replace("[unk]", " ").strip()
-        except Exception:
-            logger.exception("Second listening pass failed")
+        if find_wake(tokens) >= 0 or find_command(tokens, "start") >= 0 or voice_commands.lookup(self._index, text) is not None:
+            return False                          # a phrase with "Hey Asha" is handled by the wake-word path (which reads what follows it)
+        free = self._free_text()
+        if free is None:
             return False
         logger.info("Heard again without the phrase list: %r", free)
         words = free.split()
@@ -548,6 +557,41 @@ class WakeWordService:
         self._emit("heard")
         self._dispatch(free)
         return True
+
+    def _free_text(self) -> str | None:
+        """The phrase just heard, decoded again with no phrase list (None when that is not possible)."""
+        return self._decode_again(None, 0)
+
+    def _read_day(self, from_sample: int) -> str | None:
+        """Only what follows an absolute sample position ("on twentieth november"), decoded with the list of every day of the year: short, so quick."""
+        return self._decode_again(voice_commands.date_grammar(), max(0, (from_sample - self._seg_offset) // FRAME_SAMPLES - 4))
+
+    def _decode_again(self, grammar: str | None, first_frame: int) -> str | None:
+        if not self._seg_audio or self._vosk is None:
+            return None
+        frames = self._seg_audio[first_frame:]
+        try:
+            recognizer = self._recognizer_for(grammar)
+            for frame in frames:
+                recognizer.AcceptWaveform(self._gain(frame))
+            return json.loads(recognizer.FinalResult()).get("text", "").replace("[unk]", " ").strip()
+        except Exception:
+            logger.exception("Second listening pass failed")
+            return None
+
+    def _day_is_right(self, visits: dict[str, dict[str, str]]) -> bool:
+        """A day is only ever matched to the days a patient really has a visit on, so a day without a visit would be forced onto the nearest one. The words are
+        therefore read again against every day of the year: when a different day was said, nothing is opened (the doctor is told which days exist instead)."""
+        tokens = self._tokens_now
+        starts = [t.start for t in tokens if t.word == "on"]
+        if not starts:
+            return True                                                  # "today" / "yesterday": no day to compare
+        free = self._read_day(starts[-1])                                  # only "on thirtieth november" is read again, against every day of the year
+        heard = voice_commands.heard_day(free) if free else None
+        if heard is None:
+            return True                                                  # nothing to compare ("today", "yesterday") or no second reading
+        logger.info("Day said: %s", heard)
+        return any((int(v["date"][5:7]), int(v["date"][8:10])) == heard for v in visits.values() if v.get("date"))
 
     def _gain(self, frame: bytes) -> bytes:
         gain = min(8.0, max(1.0, 0.06 / max(self._speech_rms, 1e-4)))
@@ -574,6 +618,7 @@ class WakeWordService:
         """Act on one decoded phrase. Tokens carry absolute frame positions."""
         if not tokens:
             return
+        self._tokens_now = tokens
         with self._lock:
             self._heard = " ".join(token.word for token in tokens)
             self._heard_at = time.monotonic()
@@ -582,7 +627,7 @@ class WakeWordService:
         now = time.monotonic()
         with self._lock:
             recording = self._writer is not None
-            awake = self._state == "awake" and now <= self._armed_until
+            awake = (self._state == "awake" and now <= self._armed_until) or (self._session_on and not self._session_paused and not recording)
             pending_cut = self._stop_cut if now <= self._stop_cut_until else None
 
         if not recording and (self._answer_dialog(tokens) or self._answer_clarification(tokens)):
@@ -590,8 +635,10 @@ class WakeWordService:
         wake = find_wake(tokens)
         if recording:
             stop = find_command(tokens, "stop")
-            if stop >= 0:
-                if 0 <= wake < stop:
+            cancel = max(find_command(tokens, "cancel"), find_command(tokens, "discard"))
+            end = stop if stop >= 0 else cancel
+            if end >= 0:
+                if 0 <= wake < end:
                     cut = tokens[wake - 1].start
                 elif pending_cut is not None:
                     cut = pending_cut
@@ -599,9 +646,18 @@ class WakeWordService:
                     logger.info("Ignoring 'stop recording' without 'Hey Asha'")
                     return
                 self._set_command("stop")
-                logger.info("Stop command heard")
-                self.stop_recording("voice", cut_at_frame=max(0, cut - int(STOP_TRIM_SECONDS * SAMPLE_RATE)))
+                logger.info("Stop command heard" if stop >= 0 else "Cancel command heard")
+                entry = self.stop_recording("voice", cut_at_frame=max(0, cut - int(STOP_TRIM_SECONDS * SAMPLE_RATE)))
+                if stop < 0 and entry is not None:       # "cancel recording": the clip is kept until the doctor confirms deleting it, so a misheard word never loses a conversation
+                    self._publish_intent({"action": "recording", "do": "delete", "session_id": entry["session_id"], "heard": "cancel recording"})
             elif wake >= 0:
+                rest = voice_commands.lookup(self._index, " ".join(t.word for t in tokens[wake + 1:])) if len(tokens) > wake + 1 else None
+                if rest is not None and rest.get("action") == "session":          # "Hey Asha, stop listening" while recording: the recording goes on
+                    if rest["do"] == "on":
+                        self.start_session("voice")
+                    else:
+                        self.stop_session("voice")
+                    return
                 with self._lock:
                     self._stop_cut = tokens[wake - 1].start
                     self._stop_cut_until = now + STOP_WINDOW_SECONDS
@@ -651,6 +707,15 @@ class WakeWordService:
         meaning = voice_commands.lookup(self._index, text)
         if meaning is None:
             return
+        if meaning["action"] == "recording" and meaning["do"] == "cancel":
+            self._publish_intent({"action": "say", "text": "No recording is running.", "heard": text})
+            return
+        if meaning["action"] == "session":
+            if meaning["do"] == "on":
+                self.start_session("voice")
+            else:
+                self.stop_session("voice")
+            return
         if meaning["action"] not in ("patient", "dialog"):
             self._publish_intent({**meaning, "heard": text})
             return
@@ -658,14 +723,28 @@ class WakeWordService:
             self.begin_dialog(meaning["kind"], None)
             return
         options = [self._directory[i] for i in meaning["patients"] if i in self._directory]
+        visits = meaning.get("visits") or {}                 # a visit on a given day, per patient
+        if visits and not self._day_is_right({pid: v for pid, v in visits.items() if pid in self._directory}):
+            days = sorted({v["when"] for pid, v in self._all_visits(options).items()} if options else set())
+            names = options[0]["name"] if len(options) == 1 else "These patients"
+            self._publish_intent({"action": "say", "text": f"{names} has no visit on that day." + (f" The visits are on {' and '.join(days)}." if days else ""), "heard": text})
+            return
         if len(options) == 1:
-            self._patient_chosen(meaning["view"], options[0], text)
+            self._patient_chosen(meaning["view"], options[0], text, visits.get(options[0]["id"]))
         elif len(options) > 1:
             grammar, answers = voice_commands.clarify_grammar(options, self._has_word)
             with self._lock:
-                self._clarify = {"view": meaning["view"], "options": options, "answers": answers, "until": time.monotonic() + CLARIFY_SECONDS}
+                self._clarify = {"view": meaning["view"], "options": options, "answers": answers, "visits": visits, "until": time.monotonic() + CLARIFY_SECONDS}
                 self._clarify_grammar = grammar
             self._emit("clarify")
+
+    def _all_visits(self, options: list[dict[str, Any]]) -> dict[str, dict[str, str]]:
+        """Every visit day the assistant knows of for these patients (so the doctor can be told which days exist)."""
+        out: dict[str, dict[str, str]] = {}
+        for o in options:
+            for v in o.get("visits") or []:
+                out[v["id"]] = {"when": voice_commands._pretty_day(v["date"])}
+        return out
 
     def _answer_clarification(self, tokens: list[Token]) -> bool:
         with self._lock:
@@ -678,16 +757,18 @@ class WakeWordService:
         choice = pending["answers"][text]
         self._end_clarification()
         if choice is not None:
-            self._patient_chosen(pending["view"], pending["options"][choice], text)
+            chosen = pending["options"][choice]
+            self._patient_chosen(pending["view"], chosen, text, (pending.get("visits") or {}).get(chosen["id"]))
         else:
             self._publish_intent({"action": "go", "target": "stay", "heard": text})
         return True
 
-    def _patient_chosen(self, view: str, entry: dict[str, Any], heard: str) -> None:
+    def _patient_chosen(self, view: str, entry: dict[str, Any], heard: str, visit: dict[str, str] | None = None) -> None:
         if view in ("referral", "task"):
             self.begin_dialog(view, entry)
         else:
-            self._publish_intent({"action": "patient", "view": view, "patient_id": entry["id"], "label": entry["name"], "heard": heard})
+            extra = {"visit_id": visit["id"], "when": visit["when"]} if visit else {}
+            self._publish_intent({"action": "patient", "view": view, "patient_id": entry["id"], "label": entry["name"], "heard": heard, **extra})
 
     # ── creating a referral or a task by voice ───────────────────────
 
@@ -812,10 +893,39 @@ class WakeWordService:
         with self._lock:
             self._intent_seq += 1
             self._last_intent = {"seq": self._intent_seq, **intent}
-            if self._state == "awake":                  # the command was understood: the turn is over, the next one starts with "Hey Asha"
+            if self._state == "awake":                  # the command was understood: the turn is over, the next one starts with "Hey Asha" (unless a session is on)
                 self._state, self._armed_until = "listening", 0.0
+            if self._session_on and not self._session_paused:
+                self._session_until = time.monotonic() + SESSION_IDLE_SECONDS
         logger.info("Voice command: %s", {k: v for k, v in intent.items() if k != "heard"})
         self._emit("intent")
+
+    # ── the listening session ("Hey Asha, start listening" ... "stop listening") ─────
+
+    def start_session(self, source: str = "voice") -> bool:
+        with self._lock:
+            if not self._available:
+                return False
+            self._session_on = True
+            self._session_paused = self._writer is not None
+            self._session_until = time.monotonic() + SESSION_IDLE_SECONDS
+            if self._state == "awake":                  # the wake word did its job
+                self._state, self._armed_until = "listening", 0.0
+        logger.info("Listening session started (%s)", source)
+        self._emit(f"session_started:{source}")
+        return True
+
+    def stop_session(self, source: str = "voice") -> bool:
+        with self._lock:
+            was = self._session_on
+            self._session_on = self._session_paused = False
+            self._session_until = 0.0
+            if self._state == "awake":
+                self._state, self._armed_until = "listening", 0.0
+        if was:
+            logger.info("Listening session stopped (%s)", source)
+            self._emit(f"session_stopped:{source}")
+        return was
 
     def choose_option(self, patient_id: str) -> None:
         """The doctor tapped one of the options instead of saying it."""
@@ -826,7 +936,9 @@ class WakeWordService:
         for o in pending["options"]:
             if o["id"] == patient_id:
                 self._end_clarification()
-                self._publish_intent({"action": "patient", "view": pending["view"], "patient_id": o["id"], "label": o["name"], "heard": "tapped"})
+                visit = (pending.get("visits") or {}).get(o["id"])
+                extra = {"visit_id": visit["id"], "when": visit["when"]} if visit else {}
+                self._publish_intent({"action": "patient", "view": pending["view"], "patient_id": o["id"], "label": o["name"], "heard": "tapped", **extra})
                 return
 
     def _begin_voice_recording(self, last_word: Token) -> None:
@@ -880,6 +992,15 @@ class WakeWordService:
                 self._state = "listening"
         if expired:
             self._emit("wake_window_expired")
+        with self._lock:                                 # a quiet spell ends the session (not while a recording, a question or a dialog is open)
+            idle = (self._session_on and not self._session_paused and self._dialog is None and self._clarify is None and self._writer is None
+                    and time.monotonic() > self._session_until)
+            if idle:
+                self._session_on = False
+                self._session_until = 0.0
+        if idle:
+            logger.info("Listening session ended after a quiet spell")
+            self._emit("session_expired")
 
     def _path_for(self, session_id: str) -> Path:
         return self._recordings_dir / f"{session_id}.wav"

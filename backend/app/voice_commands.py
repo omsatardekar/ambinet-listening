@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date, timedelta
 from typing import Any, Callable
 
 DIGITS = "zero one two three four five six seven eight nine".split()
@@ -66,13 +67,46 @@ NAV: dict[str, dict[str, Any]] = {
     "create a referral": {"action": "dialog", "kind": "referral"},
     "add a task": {"action": "dialog", "kind": "task"},
     "create a task": {"action": "dialog", "kind": "task"},
+    # a listening session: after "Hey Asha, start listening" commands need no "Hey Asha" until "stop listening" (handled by the voice service, never fuzzy)
+    "start listening": {"action": "session", "do": "on"},
+    "keep listening": {"action": "session", "do": "on"},
+    "continue listening": {"action": "session", "do": "on"},
+    "stay with me": {"action": "session", "do": "on"},
+    "stop listening": {"action": "session", "do": "off"},
+    "pause listening": {"action": "session", "do": "off"},
+    "go to sleep": {"action": "session", "do": "off"},
+    # moving through the page in front of the doctor (a long note, the transcript)
+    "scroll down": {"action": "scroll", "do": "down"},
+    "scroll up": {"action": "scroll", "do": "up"},
+    "scroll to the top": {"action": "scroll", "do": "top"},
+    "scroll to the bottom": {"action": "scroll", "do": "bottom"},
+    "keep scrolling": {"action": "scroll", "do": "keep"},          # a slow, steady scroll that goes on until "stop scrolling", a touch of the page, or the end of the page
+    "stop scrolling": {"action": "scroll", "do": "stop"},
+    # the menu on the left: fold it away to give the page room, or bring it back
+    "close menu": {"action": "menu", "do": "close"},
+    "open menu": {"action": "menu", "do": "open"},
+    # the recording that was just made (the page plays it, or asks before deleting it); never fuzzy
+    "play recording": {"action": "recording", "do": "play"},
+    "delete recording": {"action": "recording", "do": "delete"},
+    "cancel recording": {"action": "recording", "do": "cancel"},      # while recording it is heard by the recorder itself (stops and offers to delete); here nothing is running
 }
 for _n in range(1, 6):
     NAV[f"apply suggestion {DIGITS[_n]}"] = {"action": "ui", "do": "apply", "n": _n}
     NAV[f"skip suggestion {DIGITS[_n]}"] = {"action": "ui", "do": "skip", "n": _n}
 for _n in range(1, 10):
     NAV[f"open patient number {DIGITS[_n]}"] = {"action": "queue", "position": _n}
-VERBS = {"show summary of": "summary", "show history of": "history", "open": "chart", "start visit with": "start_visit", "create a referral for": "referral", "add a task for": "task"}
+VERBS = {"show summary of": "summary", "show history of": "history", "open": "chart", "start visit with": "start_visit", "create a referral for": "referral", "add a task for": "task",
+         # a patient's visits: the whole history, or the newest one ("latest" opens the newest visit, "history" the chart at the visit list)
+         "open encounter history of": "history", "show encounter history of": "history", "open visit history of": "history", "show visit history of": "history",
+         "show encounters of": "history", "open encounters of": "history",
+         "show latest encounter of": "latest", "open latest encounter of": "latest", "show last encounter of": "latest", "open last encounter of": "latest",
+         "show latest visit of": "latest", "open latest visit of": "latest", "show last visit of": "latest", "open last visit of": "latest"}
+# a visit of a patient on a day the patient really had one ("show encounter of Raman on thirtieth November"); the days come from the page, so nothing else can match
+DATED_VERBS = ("show encounter of", "open encounter of")
+MAX_DATED_PHRASES = 3000                 # the phrase list must stay small: today's patients come first and fill it first
+_CARD = ("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())
+_ORD = ("zeroth first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth fifteenth sixteenth seventeenth eighteenth nineteenth".split())
+_MONTHS = "january february march april may june july august september october november december".split()
 
 # Other ways of saying the same thing. Each alias is added to the phrase list the recogniser may hear (when the model knows its words) and means exactly
 # what the command on the right means. Risky commands (confirm, cancel, apply or skip a suggestion) have no aliases on purpose.
@@ -107,6 +141,17 @@ ALIASES: dict[str, list[str]] = {
     "show soap note": ["open soap note", "soap note", "show the soap note", "open the soap note", "show soap", "open soap"],
     "create a referral": ["new referral", "make a referral", "start a referral", "create referral", "add a referral"],
     "add a task": ["new task", "make a task", "add task", "start a task"],
+    "scroll down": ["scroll", "scroll down please", "scroll down a bit", "scroll down a little", "scroll further", "page down", "go down", "move down", "scroll the page down"],
+    "scroll up": ["scroll up please", "scroll up a bit", "scroll up a little", "page up", "go up", "move up", "scroll the page up"],
+    "scroll to the top": ["go to the top", "scroll top", "back to the top", "top of the page", "scroll to top", "go to top"],
+    "scroll to the bottom": ["go to the bottom", "scroll bottom", "bottom of the page", "end of the page", "scroll to bottom", "go to bottom"],
+    "keep scrolling": ["continue scrolling", "start scrolling", "scroll slowly", "keep scrolling down", "scroll continuously", "auto scroll", "autoscroll", "scroll slowly down"],
+    "stop scrolling": ["stop scroll", "stop the scrolling", "pause scrolling", "stop scrolling please"],
+    "close menu": ["collapse menu", "close the menu", "collapse the menu", "hide menu", "hide the menu", "close sidebar", "collapse sidebar", "close the sidebar", "minimize menu", "fold menu"],
+    "open menu": ["expand menu", "open the menu", "expand the menu", "show menu", "show the menu", "open sidebar", "expand sidebar", "open the sidebar", "unfold menu"],
+    "play recording": ["play the recording", "play last recording", "play the last recording", "play my recording", "play this recording", "play it back"],
+    "delete recording": ["remove recording", "delete the recording", "remove the recording", "delete last recording", "remove last recording", "delete this recording",
+                         "remove this recording", "discard recording", "discard the recording"],
     "start next visit": ["call next patient", "call the next patient", "start the next visit", "next visit", "bring in the next patient", "start next patient"],
 }
 _ALIAS_OF: dict[str, str] = {alias: canonical for canonical, many in ALIASES.items() for alias in many}
@@ -140,11 +185,11 @@ def content_words(text: str) -> list[str]:
 
 def _safe_for_fuzzy(meaning: dict[str, Any]) -> bool:
     a = meaning.get("action")
-    return a in ("go", "ask", "dialog", "next_patient") or (a == "ui" and meaning.get("do") in ("tab", "suggestions"))
+    return a in ("go", "ask", "dialog", "next_patient", "scroll", "menu") or (a == "ui" and meaning.get("do") in ("tab", "suggestions"))
 
 
 def _fuzzy(index: dict[str, dict[str, Any]], text: str) -> dict[str, Any] | None:
-    if text.startswith("open patient") or any(text.startswith(v + " ") for v in VERBS if v != "open"):
+    if text.startswith("open patient") or any(text.startswith(v + " ") for v in (*VERBS, *DATED_VERBS) if v != "open"):
         return None                                   # a patient is named here: never guess one
     heard = content_words(text)
     if not heard:
@@ -203,6 +248,83 @@ def dialog_grammar(step: str, has_word: Callable[[str], bool]) -> tuple[str | No
     return json.dumps(sorted(answers) + ["[unk]"]), answers
 
 
+def _day_words(day: int, ordinal: bool) -> str:
+    if day < 20:
+        return (_ORD if ordinal else _CARD)[day]
+    tens, tens_ordinal = {2: ("twenty", "twentieth"), 3: ("thirty", "thirtieth")}[day // 10]
+    if day % 10 == 0:
+        return tens_ordinal if ordinal else tens
+    return f"{tens} {(_ORD if ordinal else _CARD)[day % 10]}"
+
+
+def spoken_dates(iso: str, today: date | None = None) -> list[str]:
+    """The ways a day may be said: "thirtieth november", "november thirtieth", "thirty november", "november thirty", and "today" / "yesterday" when it is one."""
+    try:
+        d = date.fromisoformat(iso[:10])
+    except ValueError:
+        return []
+    today = today or date.today()
+    month, card, order = _MONTHS[d.month - 1], _day_words(d.day, False), _day_words(d.day, True)
+    forms = [f"on {order} {month}", f"on {month} {order}", f"on {card} {month}", f"on {month} {card}"]
+    if d == today:
+        forms.append("today")
+    elif d == today - timedelta(days=1):
+        forms.append("yesterday")
+    return forms
+
+
+_DAY_WORDS = {w: n for n, w in enumerate(_CARD) if n} | {w: n for n, w in enumerate(_ORD) if n} | {"twenty": 20, "twentieth": 20, "thirty": 30, "thirtieth": 30}
+
+
+def _parse_day(words: list[str]) -> int | None:
+    """"thirtieth" -> 30, "twenty first" -> 21, "twelve" -> 12; anything else None."""
+    if not words or any(w not in _DAY_WORDS for w in words):
+        return None
+    if len(words) == 1:
+        return _DAY_WORDS[words[0]]
+    if len(words) == 2 and words[0] in ("twenty", "thirty") and _DAY_WORDS[words[1]] < 10:
+        day = _DAY_WORDS[words[0]] + _DAY_WORDS[words[1]]
+        return day if day <= 31 else None                          # "thirty eight" is not a day
+    return None
+
+
+def heard_day(text: str) -> tuple[int, int] | None:
+    """(month, day) said in free speech ("... on twenty november", "november thirtieth", "twenty first of november"), or None when no day was said."""
+    words = re.findall(r"[a-z]+", text.lower())
+    for i, w in enumerate(words):
+        if w not in _MONTHS:
+            continue
+        month = _MONTHS.index(w) + 1
+        before = words[max(0, i - 3):i]
+        if before and before[-1] == "of":
+            before = before[:-1]
+        for n in (2, 1):                                           # "twenty first" before "twenty"
+            if len(before) >= n and (day := _parse_day(before[-n:])):
+                return month, day
+        for n in (2, 1):
+            if (day := _parse_day(words[i + 1:i + 1 + n])):
+                return month, day
+    return None
+
+
+_date_grammar: str | None = None
+
+
+def date_grammar() -> str:
+    """Every day of the year said the ways above, as a recogniser phrase list: used to read again just "on <day>", so a day the patient has no visit on is
+    still recognised as that day (and not forced onto the nearest day that has one)."""
+    global _date_grammar
+    if _date_grammar is None:
+        phrases = {p for month in range(1, 13) for day in range(1, 32) for p in spoken_dates(f"2024-{month:02d}-{day:02d}") if p.startswith("on ")}
+        _date_grammar = json.dumps(sorted(phrases) + ["[unk]"])
+    return _date_grammar
+
+
+def _pretty_day(iso: str) -> str:
+    d = date.fromisoformat(iso[:10])
+    return f"{d.day} {_MONTHS[d.month - 1].capitalize()}"
+
+
 def spoken_digits(value: str) -> str:
     return " ".join(DIGITS[int(c)] for c in value if c.isdigit())
 
@@ -240,15 +362,54 @@ def build_directory(entries: list[dict[str, Any]], has_word: Callable[[str], boo
     for form, ids in by_form.items():
         for verb, view in VERBS.items():
             index[f"{verb} {form}"] = {"action": "patient", "view": view, "patients": sorted(set(ids))}
+    by_id = {e["id"]: e for e in entries}
+    dated_forms = set()                                                                                          # not the short "last three digits" forms
+    for e in entries:
+        dated_forms.update(_entry_forms(e, has_word))
+        dated_forms.add("patient " + spoken_digits(re.sub(r"\D", "", e["mrn"])))
+    dated = 0
+    for form, ids in by_form.items():
+        if form not in dated_forms:
+            continue
+        days: dict[str, dict[str, dict[str, str]]] = {}
+        for pid in sorted(set(ids)):
+            for visit in (by_id[pid].get("visits") or [])[:2]:
+                for when in spoken_dates(visit["date"]):
+                    if all(has_word(w) for w in when.split()):
+                        days.setdefault(when, {})[pid] = {"id": visit["id"], "when": _pretty_day(visit["date"]), "date": visit["date"][:10]}
+        for when, visits in days.items():
+            for verb in DATED_VERBS:
+                if dated >= MAX_DATED_PHRASES:
+                    break
+                index[f"{verb} {form} {when}"] = {"action": "patient", "view": "visit", "patients": sorted(visits), "visits": visits}
+                dated += 1
     # Used only for the seconds after "Hey Asha". The wake phrases stay in it, so saying "Hey Asha" again while it is listening still works.
-    phrases = list(index) + ["start recording", "stop recording"] + [f"{h} {a}" for h in ("hey", "hay", "hi", "hello", "okay") for a in ("asha", "asia", "ashe", "ash", "asher")]
+    asha = ("asha", "asia", "ashe", "ash", "asher")
+    session = [p for p, m in NAV.items() if m["action"] == "session"]
+    phrases = (list(index) + ["start recording", "stop recording"] + [f"{h} {a}" for h in ("hey", "hay", "hi", "hello", "okay") for a in asha]
+               + [f"hey {a} {p}" for a in asha for p in session])         # "Hey Asha, stop listening" in one breath, also while a listening session is on
     return json.dumps(sorted(set(phrases)) + ["[unk]"]), index
+
+
+_LEADING_FILLER = {"the", "a", "an", "um", "uh", "er", "erm", "please", "now", "so", "and"}
+_TRAILING_FILLER = {"please", "now", "thanks"}
+
+
+def _trim_filler(text: str) -> str:
+    """A stray "the" or "um" before a command, or "please" after it, is not part of the command ("the stop listening" is "stop listening")."""
+    words = text.split()
+    while words and words[0] in _LEADING_FILLER:
+        words.pop(0)
+    while words and words[-1] in _TRAILING_FILLER:
+        words.pop()
+    return " ".join(words)
 
 
 def lookup(index: dict[str, dict[str, Any]], text: str) -> dict[str, Any] | None:
     text = re.sub(r"\s+", " ", text.replace("[unk]", " ")).strip().lower()
     if text.startswith(PREFIX + " "):
         text = text[len(PREFIX) + 1:]
+    text = _trim_filler(text) or text
     exact = index.get(text)
     if exact is not None:
         return exact

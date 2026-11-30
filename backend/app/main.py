@@ -242,6 +242,21 @@ def wake_stop_recording() -> dict[str, Any]:
     return voice_service.snapshot()
 
 
+@app.post("/api/wake/session/start")
+def wake_session_start() -> dict[str, Any]:
+    """Same as saying "Hey Asha, start listening"."""
+    if not voice_service.start_session("button"):
+        raise HTTPException(status_code=503, detail="Voice control is not available.")
+    return voice_service.snapshot()
+
+
+@app.post("/api/wake/session/stop")
+def wake_session_stop() -> dict[str, Any]:
+    """Same as saying "stop listening"."""
+    voice_service.stop_session("button")
+    return voice_service.snapshot()
+
+
 @app.post("/api/wake/clarify")
 def wake_clarify(choice: dict[str, Any]) -> dict[str, Any]:
     """The doctor tapped one of the patients offered after "which patient?"."""

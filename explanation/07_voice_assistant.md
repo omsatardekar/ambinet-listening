@@ -137,6 +137,39 @@ States (`self._state`): `listening` (idle), `awake`, `recording`, `unavailable`.
 - Confidence thresholds: **0.45** for start/stop, **0.25** for the wake word.
 - "start" and "recording" said as two separate phrases (a pause between them) are **joined** if within 2 s (`_carry`).
 
+### 4b. The listening session ("Hey Asha, start listening")
+
+So the doctor does not have to say "Hey Asha" before every command, there is an optional **listening session**. Everything else — the phrases, aliases, fuzzy matching, patient names, dialogs — is **unchanged**; the session only changes *when* Asha is listening for commands.
+
+| You say | What happens |
+|---|---|
+| "Hey Asha, **start listening**" (also "keep listening", "continue listening", "stay with me") | the session starts: the command list stays active, and **every command works without "Hey Asha"** |
+| (any command, one after another) | each command works as usual; **each one restarts the quiet-time clock** |
+| "**stop listening**" (also "pause listening", "go to sleep"), with or without "Hey Asha" | the session ends; you are back to "Hey Asha" for each command |
+| nothing said for **2 minutes** | the session ends by itself (`SESSION_IDLE_SECONDS = 120`) |
+| "start recording" (in a session no "Hey Asha" is needed) | recording starts and the session **pauses** — conversation in the room can never fire a command |
+| "**Hey Asha, stop recording**" (still required) or the Stop button | recording stops and the session **resumes automatically** with a fresh 2 minutes |
+| "Hey Asha, stop listening" *while recording* | the session ends; the **recording keeps going** |
+
+**Commands about the recording itself** (added with the session; the browser carries them out, they are never fuzzy):
+
+| You say | What happens |
+|---|---|
+| "**play recording**" (also "play the last recording", "play it back") | the saved-recording card opens and **plays the latest clip**. The microphone is **muted while it plays**, so the playback is never mistaken for commands; stop it with the player's own button |
+| "**delete recording**" / "**remove recording**" (also "delete the recording", "discard recording") | a card asks **"Delete this recording?"** — say "**confirm**" to delete (same as the trash icon: the file and the visit's clip are removed) or "**cancel**" / tap *Keep it*; it closes by itself after 20 s |
+| "**Hey Asha, cancel recording**" (while recording) | the recording **stops and is kept**, and the same "Delete this recording?" question appears. Because a misheard "stop recording" must never lose a conversation, nothing is deleted without the confirmation |
+| "cancel recording" with nothing recording | Asha says "No recording is running." |
+
+Checked on real audio: "Hey Asha, stop recording" was never mistaken for "cancel recording" (4 of 4), and a bare "cancel recording" during a recording is ignored (it needs "Hey Asha", like stop).
+
+**What the doctor sees:** a small glass pill, bottom-right by default, with an animated wave, the text **"Asha is listening"**, the last thing heard, the **time left** (with a thin bar), the hint *"say stop listening"* and a **×** button. It can be **dragged anywhere** (mouse, touch, or arrow keys when focused) and **remembers its place**. During a recording it turns into **"Paused while recording — resumes after Hey Asha, stop recording"**. The header status reads "Listening: say a command".
+
+**How it is built:** a flag `_session_on` plus `_session_paused` and a deadline in `wakeword.py`. While the session is on and not paused, the server uses the **command grammar** (instead of the tiny wake list) and treats every phrase as if the wake word had just been said. `start_recording` sets *paused*; `stop_recording` clears it and restarts the clock; `_publish_intent` restarts the clock; the idle check runs in the same loop that expires the wake window. The state sent to the browser has a `session` object (`on`, `paused`, `left`, `idle_total`); the page counts down locally from it. Buttons: `POST /api/wake/session/start` and `/stop`.
+
+**Tested on real audio** (synthetic speech through the real Vosk model): start listening → "open corrections", "how many left", "who is waiting" with no "Hey Asha" → "start recording" → "show schedule" *during* the recording is ignored → "Hey Asha, stop recording" → commands work again → "stop listening" → commands are ignored again. One bug was found and fixed this way: "Hey Asha, start listening" said in one breath was matched to the nearest phrase on the tiny list, "start recording"; the `listening` phrases were added to that list.
+
+**Honest limits:** in a session the second listening pass and the flexible matching are the same as before, so ordinary conversation near the microphone *outside a recording* could occasionally match a command (words like "tasks", "referrals", "summary" are in the list). That is why the session ends after two quiet minutes, pauses during recordings, and is always visible. "Confirm" and "cancel" only do something when a form or dialog is open (no screen listens for them otherwise). A stricter mode (exact phrases only while in a session) is a simple option if it is ever needed.
+
 ---
 
 ## 5. From text to meaning: `voice_commands.py`
@@ -180,6 +213,23 @@ Each spoken phrase maps to an **intent**, a small dictionary the browser underst
 
 Risky actions need the exact phrase, and **a patient is never guessed**. This was a deliberate safety decision.
 
+### 5d. A patient's visits: history, the latest one, and one on a given day
+
+| You say | What opens |
+|---|---|
+| "**open encounter history of Raman**" (also "show encounter history of…", "show visit history of…", "show encounters of…") | the patient's chart, scrolled to the **Encounter timeline** |
+| "**show latest encounter of Raman**" (also "open latest…", "show last encounter of…", "…visit of…") | the **newest visit** of that patient (open or signed); Asha says its date |
+| "**show encounter of Raman on 30 November**" (also "on November thirtieth", "on thirty November", "open encounter of…") | **the visit on that day**; Asha says "Showing the visit of Raman Sharma on 30 November" |
+| "show encounter of Raman **today**" / "**yesterday**" | the visit of today / yesterday, if there is one |
+
+All of them work with the **patient's name** (first, last or both) **or ID** ("…of patient one zero zero zero zero one"). If two patients fit the name, Asha asks which one.
+
+**How the days work.** The page's directory call (`POST /api/doctor/voice/directory`, every 2 minutes) now also carries each patient's **two newest visits** that this doctor may open (their own, and other doctors' signed visits under the same rule as the chart), with the local day of each. For those days only, the server adds the phrases ("show encounter of raman on thirtieth november", four ways of saying the day) to the command list — capped at 3 000 phrases, today's patients first, so recognition stays fast (setting up the list takes about 10–25 ms).
+
+**A safeguard that was found by testing.** A phrase list can only choose what is on it, so a day the patient has **no** visit on ("…on twentieth November") was forced onto the nearest phrase (30 November) and opened the wrong visit. Now, after a dated phrase is matched, the server **re-reads just "on <day>"** from the same audio against a list of *every* day of the year (about 65 ms), and if the day said is not one of the patient's visit days it opens nothing and says, for example: *"Raman Sharma has no visit on that day. The visits are on 12 November and 30 November."* (Checked on real audio: five dated phrases opened the right visit; the day without a visit gave that answer.)
+
+**Limits to state:** only the two newest visits of each patient have a dated phrase (older ones: "open encounter history of …" and pick it on screen); a very unusual name that the voice model does not know cannot be said (use the patient's ID); and the "last two visits" reach is the same as the chart's (see document 05).
+
 ---
 
 ## 6. Recording by voice (and by button)
@@ -215,6 +265,43 @@ The server stores the last intent in its state: `intent: {seq: 17, action: "go",
 | `say` | just spoken, e.g. "Open a patient first, or say the patient's name…" or "Cancelled." |
 
 All of these use the **same normal API calls and permissions** as clicking. The voice assistant has **no special powers**: if a click would be refused, so is the voice command.
+
+#### How "go back" knows where you were (it does not keep a list)
+
+Nothing in the voice code remembers pages. "Go back" is just `{"action": "go", "target": "back"}`, and the page handles it with one line: `navigate(-1)` (`layout.tsx`, in `onIntent`). That is **React Router asking the browser to go one step back in its own history** — exactly what the browser's Back button does.
+
+- Every time a page is opened (by a click, or by a command such as "show appointments"), the browser pushes an entry on a **history stack**. Going back pops the top entry and shows the one under it.
+- Example: *Dashboard → "show appointments" → "go back"* returns to the **Dashboard**, because that is the entry beneath Appointments. Saying it again keeps stepping back (Appointments → chart → visit → …).
+- Page changes done as a **replace** (redirects such as the sign-in page, or after a visit is discarded) add no entry, so "back" skips them.
+- With nothing earlier in the tab (for example right after signing in) "back" does nothing; a reload keeps the history, a new tab starts a new one.
+- **"Go home" does not use history**: it always opens the Dashboard (`/doctor`).
+
+#### Scrolling the page: "scroll down", "keep scrolling" (`app/doctor/pageScroll.ts`)
+
+| You say | What happens |
+|---|---|
+| "**scroll down**" (also "scroll", "page down", "scroll down a bit", "go down") | the page moves down **three quarters of the screen**, smoothly, so the last lines stay in view; say it again for the next part |
+| "**scroll up**" (also "page up", "go up") | the same, upwards |
+| "**keep scrolling**" (also "scroll slowly", "continue scrolling", "start scrolling", "auto scroll") | a **slow, steady scroll** at a reading pace (about **45 pixels a second**) that goes on by itself |
+| "**stop scrolling**" (also "stop scroll", "pause scrolling") | the steady scroll stops |
+| "scroll to the top" / "scroll to the bottom" (also "go to the bottom", "end of the page") | jumps there, smoothly |
+
+The steady scroll **stops by itself** when: it reaches the end of the page (a small "End of the page" message), the doctor **touches the page** (mouse wheel, touch, a key, a click), any **other voice command** is given, the doctor goes to another page, or five minutes have passed. To stop it *by voice*, say "Hey Asha, stop scrolling" — or just "stop scrolling" during a listening session. If a pop-up panel is open (a form, a dialog), that panel is the one that scrolls, not the page behind it.
+
+The commands go through the same server path as every other command (`action: "scroll"`), and the same flexible matching (so "scroll down please" or "scrolling slowly" work). The scrolling itself runs in the browser; it was checked in a real Chrome: 528 of 704 pixels for one "scroll down", 44 px/s for the steady scroll, and it stopped on a wheel touch, on the stop command, and at the end of the page.
+
+#### The menu on the left: "close menu" / "open menu"
+
+| You say | What happens |
+|---|---|
+| "**close menu**" (also "collapse menu", "collapse the menu", "hide menu", "close the sidebar") | the side menu folds to its narrow icon strip, giving the page more room |
+| "**open menu**" (also "expand menu", "show menu", "open the sidebar", or just "menu") | the menu opens to full width again |
+
+How it works: the server turns the phrase into `{"action": "menu", "do": "close" | "open"}`; the page sends it as a browser event (`asha-menu`) and the shared page shell (`mock/ui.tsx`, `Shell`) folds or unfolds the menu — exactly what the "Collapse menu" button does, including **remembering the choice** for the next visit. A bare "menu" opens it (the harmless direction); closing always needs "close", "hide" or "collapse". Checked on real speech (7 phrasings, with and without "Hey Asha"); the fold itself was type-checked, not yet watched in a browser.
+
+**Also added:** stray filler words around a command are ignored — a leading "the", "um", "please" and a trailing "please", so "the stop listening" or "show appointments please" work. (This was found when a larger phrase list made the model hear "the stop listening".)
+
+---
 
 ### 7c. A full worked example — "Hey Asha, show appointments"
 | Time | Where | What happens |
@@ -282,6 +369,22 @@ Typical result: the page changes about half a second after you stop speaking.
 4. The flexible matching now keeps question words and "show" words apart, and ignores time words like "today".
 
 **Still true:** when Asha *answers aloud* (for example reading the queue), the microphone is muted until she finishes, so wait for her to stop before the next "Hey Asha".
+
+### 10b. "She answered twice": Asha must never act on her own voice
+
+**Symptom:** after "how many patients are left" Asha answered, and a few seconds later answered again (with the on-screen message and tick).
+
+**What was found (by testing, not guessing):**
+1. **Her own words can be a command.** "You have 3 patients left today, 1 of them waiting" was heard back by the voice model as *"three patients left today"* — which is the question "how many patients are left". So her answer could trigger the same answer again. (Checked on real speech: her answer sentences were fed to the model and this one triggered the command.)
+2. **A real bug in the muting.** When a new answer starts, the speech engine cancels the old one, and the old one then reports "finished" *while the new one is still speaking*. The old code unmuted the microphone 200 ms after that report — in the middle of the new answer — so she heard herself.
+3. **Two open tabs** would each stream the microphone and each speak the answer (one in the background, one in front).
+
+**Fixes (all in the page, `frontend/src`):**
+- `speechMute.ts` — the muting rules in one tested place: muted **from the moment she is asked to speak** (not when the sound starts), the **newest** answer owns the muting (a cancelled one can no longer unmute), a **450 ms tail** after she stops, never longer than 6 s, and muted while a saved recording plays.
+- `speechEcho.ts` — a command that is **mostly her own last sentence** (at least two meaningful words, at least 75 % of them hers) heard within 1.5 s of her speaking is **ignored**. A single shared word is not enough, so a quick real follow-up such as "show my patients" still works. 15 sentence pairs were tested.
+- `voiceTabs.ts` — tabs tell each other which one is in front (`BroadcastChannel`). A tab **behind another tab** neither streams the microphone nor answers. A lone tab in the background keeps working, so a recording is never cut.
+
+**Limits to state:** the guard compares words, so if the microphone mangles her sentence beyond recognition it may still pass, and a real question that repeats her wording within 1.5 s of her finishing would be ignored (ask again). Headphones remove the problem completely. This was checked with unit tests and a real-speech replay, not yet with a real microphone and speakers in a room.
 
 ---
 

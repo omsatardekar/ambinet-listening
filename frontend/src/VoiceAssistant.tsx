@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import "./VoiceAssistant.css";
+import { looksLikeEcho } from "./speechEcho";
+import { thisTabIsActive, watchTabs } from "./voiceTabs";
+import { beginSpeech, lastSpoken, micMuted, setPlayback, sinceSpeechEnded, speechFinished, speechStarted } from "./speechMute";
 
 /**
  * Hands-free voice control for the whole app.
@@ -22,9 +25,12 @@ export type VoiceIntent =
   | { seq: number; action: "say"; text: string; heard?: string }
   | { seq: number; action: "referral_draft"; patient_id: string; label: string; specialty: string | null; urgency: "routine" | "urgent"; reason: string; heard?: string }
   | { seq: number; action: "task_draft"; title: string; patient_id: string | null; label: string | null; heard?: string }
+  | { seq: number; action: "recording"; do: "play" | "delete"; session_id?: string; heard?: string }
+  | { seq: number; action: "scroll"; do: "down" | "up" | "top" | "bottom" | "keep" | "stop"; heard?: string }
+  | { seq: number; action: "menu"; do: "close" | "open"; heard?: string }
   | { seq: number; action: "next_patient"; heard?: string }
   | { seq: number; action: "queue"; position: number; heard?: string }
-  | { seq: number; action: "patient"; view: "summary" | "history" | "chart" | "start_visit"; patient_id: string; label: string; heard?: string };
+  | { seq: number; action: "patient"; view: "summary" | "history" | "chart" | "start_visit" | "latest" | "visit"; patient_id: string; label: string; visit_id?: string; when?: string; heard?: string };
 /** "Which patient?" when a spoken name fits more than one. The doctor answers by voice or taps one. */
 /** A referral or task being created by voice, one question at a time. */
 export type VoiceDialog = { kind: "referral" | "task"; step: "specialty" | "urgency" | "reason" | "title"; prompt: string; patient: string | null; data: { specialty?: string; urgency?: string }; options: string[]; heard: string; left: number };
@@ -51,6 +57,8 @@ type VoiceState = {
   heard?: string;
   heard_age?: number | null;
   intent?: VoiceIntent | null;
+  /** "Hey Asha, start listening": commands need no "Hey Asha" until "stop listening", a quiet spell, or a recording (which pauses it). */
+  session?: { on: boolean; paused: boolean; left: number; idle_total: number };
   clarify?: VoiceClarify | null;
   dialog?: VoiceDialog | null;
   recordings: Recording[];
@@ -68,10 +76,7 @@ type MicStatus = "requesting" | "ready" | "denied" | "unsupported" | "error";
 
 type Mode = "offline" | "loading" | "unavailable" | "mic" | "waiting" | "idle" | "awake" | "recording";
 
-/** While Asha talks, the microphone is muted so she never hears herself. */
-let speaking = false;
-let speakingSince = 0;
-const MAX_MUTE_MS = 6000;      // never keep the microphone muted longer than this, whatever the speech engine does
+/** While Asha talks (or a recording plays), the microphone is muted so she never hears herself: see speechMute.ts. */
 let preferred: SpeechSynthesisVoice | null = null;
 function pickVoice(): SpeechSynthesisVoice | null {
   if (preferred) return preferred;
@@ -82,13 +87,14 @@ function pickVoice(): SpeechSynthesisVoice | null {
 /** Asha answers out loud, like a conversation. Short sentences only. */
 export function speak(text: string): void {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  const token = beginSpeech(text);                    // muted from this moment; the newest utterance owns the muting
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   const v = pickVoice();
   if (v) u.voice = v;
   u.rate = 1.02;
-  u.onstart = () => { speaking = true; speakingSince = Date.now(); };
-  u.onend = u.onerror = () => { window.setTimeout(() => { speaking = false; }, 200); };
+  u.onstart = () => speechStarted(token);
+  u.onend = u.onerror = () => speechFinished(token);
   window.speechSynthesis.speak(u);
 }
 
@@ -199,12 +205,96 @@ function VoiceWave({ level, active }: { level: number; active: boolean }) {
   return <canvas ref={canvasRef} className="va-wave" aria-hidden="true" />;
 }
 
+/* ─── "Asha is listening" pill: shown during a listening session; drag it anywhere, the place is remembered ─── */
+const PILL_KEY = "ashaPillPosition";
+type PillPos = { x: number; y: number };
+
+function readPillPos(): PillPos | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(PILL_KEY) ?? "null") as PillPos | null;
+    return v && typeof v.x === "number" && typeof v.y === "number" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function ListeningPill({ paused, left, total, heard, onStop }: { paused: boolean; left: number; total: number; heard: string | null; onStop: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ dx: number; dy: number } | null>(null);
+  const [pos, setPos] = useState<PillPos | null>(readPillPos);
+
+  const clamp = (p: PillPos): PillPos => {
+    const el = ref.current;
+    const w = el?.offsetWidth ?? 300;
+    const h = el?.offsetHeight ?? 64;
+    return { x: Math.min(Math.max(8, p.x), Math.max(8, window.innerWidth - w - 8)), y: Math.min(Math.max(8, p.y), Math.max(8, window.innerHeight - h - 8)) };
+  };
+  const remember = (p: PillPos) => {
+    try { localStorage.setItem(PILL_KEY, JSON.stringify(p)); } catch { /* the place is just not remembered */ }
+  };
+
+  useEffect(() => {
+    const onResize = () => setPos((p) => (p ? clamp(p) : p));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const style = pos ? { left: pos.x, top: pos.y, right: "auto", bottom: "auto" } : undefined;
+  return (
+    <div
+      ref={ref}
+      className={`va-session${paused ? " va-session-paused" : ""}`}
+      style={style}
+      role="status"
+      aria-live="polite"
+      aria-label="Asha listening session. Drag to move."
+      tabIndex={0}
+      title="Drag to move"
+      onPointerDown={(e) => {
+        if ((e.target as HTMLElement).closest("button")) return;
+        const box = e.currentTarget.getBoundingClientRect();
+        drag.current = { dx: e.clientX - box.left, dy: e.clientY - box.top };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        if (drag.current) setPos(clamp({ x: e.clientX - drag.current.dx, y: e.clientY - drag.current.dy }));
+      }}
+      onPointerUp={() => {
+        if (!drag.current) return;
+        drag.current = null;
+        setPos((p) => { if (p) remember(p); return p; });
+      }}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 64 : 16;
+        const delta: Record<string, [number, number]> = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] };
+        const move = delta[e.key];
+        if (!move || !ref.current) return;
+        e.preventDefault();
+        const box = ref.current.getBoundingClientRect();
+        const next = clamp({ x: box.left + move[0], y: box.top + move[1] });
+        setPos(next);
+        remember(next);
+      }}
+    >
+      <span className="va-bars" aria-hidden="true"><i /><i /><i /><i /><i /></span>
+      <div className="va-session-text">
+        <strong>{paused ? "Paused while recording" : "Asha is listening"}</strong>
+        <span>{paused ? "Resumes after “Hey Asha, stop recording”" : heard ? `Heard “${heard}”` : "Say a command, or “stop listening”"}</span>
+      </div>
+      {!paused && <span className="va-session-time" aria-label={`Turns off in ${Math.ceil(left)} seconds`}>{formatClock(left)}</span>}
+      <button type="button" className="va-session-stop" onClick={onStop} aria-label="Stop listening" title="Stop listening">×</button>
+      {!paused && <span className="va-session-left" style={{ width: `${Math.min(100, (left / Math.max(1, total)) * 100)}%` }} />}
+    </div>
+  );
+}
+
 /* ─── Main component ─── */
 function VoiceAssistant({
   backendOnline,
   onStatusChange,
   onClipSaved,
   onIntent,
+  onClipDeleted,
 }: {
   backendOnline: boolean;
   onStatusChange: (status: VoiceStatus) => void;
@@ -212,6 +302,8 @@ function VoiceAssistant({
   onClipSaved?: (clip: Recording) => void;
   /** Called once for each spoken command besides start / stop recording ("show appointments", "show summary of …"). */
   onIntent?: (intent: VoiceIntent) => void;
+  /** Called after a saved recording was deleted (by voice), so the page can forget it. */
+  onClipDeleted?: (sessionId: string) => void;
 }) {
   const [voice, setVoice] = useState<VoiceState>(INITIAL);
   const [mic, setMic] = useState<MicStatus>("requesting");
@@ -221,6 +313,9 @@ function VoiceAssistant({
   const [savedClip, setSavedClip] = useState<Recording | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [playKey, setPlayKey] = useState(0);                          // each "play recording" starts the player again
+  const [confirmDelete, setConfirmDelete] = useState<Recording | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
   const wasRecording = useRef(false);
@@ -235,8 +330,10 @@ function VoiceAssistant({
 
   // ── State stream: initial snapshot, then live WebSocket updates ──
   // The first state after connecting only tells us which command was heard last; it is never acted on again.
+  const [stateAt, setStateAt] = useState(() => Date.now());           // when the last full state arrived: the session countdown runs from it
   const accept = (state: VoiceState) => {
     if (lastIntent.current === null) lastIntent.current = state.intent?.seq ?? 0;
+    setStateAt(Date.now());
     setVoice(state);
   };
 
@@ -333,7 +430,7 @@ function VoiceAssistant({
         let outgoing = new Int16Array(0);
 
         processor.onaudioprocess = (event) => {
-          const input = speaking && Date.now() - speakingSince < MAX_MUTE_MS ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
+          const input = micMuted() ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
           const merged = new Float32Array(pending.length + input.length);
           merged.set(pending);
           merged.set(input, pending.length);
@@ -358,7 +455,7 @@ function VoiceAssistant({
           let offset = 0;
           while (converted.length - offset >= FRAME_SAMPLES) {
             const connection = socketRef.current;
-            if (connection?.readyState === WebSocket.OPEN) {
+            if (connection?.readyState === WebSocket.OPEN && thisTabIsActive(document.visibilityState === "visible")) {
               connection.send(converted.slice(offset, offset + FRAME_SAMPLES).buffer);
             }
             offset += FRAME_SAMPLES;
@@ -391,6 +488,8 @@ function VoiceAssistant({
     };
   }, []);
 
+  useEffect(() => watchTabs(), []);                                   // tell other open tabs whether this one is in front
+
   // Countdown start: when the wake word is heard
   useEffect(() => {
     if (voice.state === "awake") setAwakeSince((current) => current ?? Date.now());
@@ -408,11 +507,56 @@ function VoiceAssistant({
     wasRecording.current = recording;
   }, [voice.state, voice.recordings]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Commands about the saved recording ("play recording", "delete recording", "cancel recording") are carried out here; "confirm" and "cancel" answer the delete question.
+  const ownIntent = (intent: VoiceIntent): boolean => {
+    if (intent.action === "recording") {
+      const clip = (intent.session_id ? voice.recordings.find((r) => r.session_id === intent.session_id) : undefined) ?? savedClip ?? voice.recordings[0] ?? null;
+      if (!clip) { setNotice(intent.do === "play" ? "There is no recording to play." : "There is no recording to delete."); return true; }
+      if (intent.do === "play") { setSavedClip(clip); setPlayKey((k) => k + 1); } else setConfirmDelete(clip);
+      return true;
+    }
+    if (intent.action === "ui" && confirmDelete && (intent.do === "confirm" || intent.do === "cancel")) {
+      if (intent.do === "confirm") void deleteClip(confirmDelete); else setConfirmDelete(null);
+      return true;
+    }
+    return false;
+  };
+  const deleteClip = async (clip: Recording) => {
+    setConfirmDelete(null);
+    try {
+      const response = await fetch(`/api/wake/recordings/${clip.session_id}`, { method: "DELETE" });
+      if (!response.ok && response.status !== 404) throw new Error("not deleted");
+      setSavedClip((current) => (current?.session_id === clip.session_id ? null : current));
+      onClipDeleted?.(clip.session_id);
+    } catch {
+      setNotice("The recording could not be deleted.");
+    }
+  };
+
   // A new spoken command: hand it to the page (the first state after connecting is only remembered, never replayed).
   useEffect(() => {
     if (lastIntent.current === null || !voice.intent) return;
-    if (voice.intent.seq !== lastIntent.current) { lastIntent.current = voice.intent.seq; onIntent?.(voice.intent); }
+    if (voice.intent.seq !== lastIntent.current) {
+      lastIntent.current = voice.intent.seq;
+      if (!thisTabIsActive(document.visibilityState === "visible")) return;       // a tab behind another open tab must not answer (it would be said twice)
+      if (looksLikeEcho(voice.intent.heard, lastSpoken(), sinceSpeechEnded())) return;       // her own words coming back through the microphone
+      if (!ownIntent(voice.intent)) onIntent?.(voice.intent);
+    }
   }, [voice.intent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // the delete question and short notices go away by themselves; the microphone is only muted while a recording plays
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const t = window.setTimeout(() => setConfirmDelete(null), 20000);
+    return () => window.clearTimeout(t);
+  }, [confirmDelete]);
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+  useEffect(() => { if (!savedClip) setPlayback(false); }, [savedClip]);
+  useEffect(() => () => setPlayback(false), []);
 
   // "Which patient?": ask it out loud once, the answer is given by voice or by tapping an option.
   useEffect(() => {
@@ -466,7 +610,7 @@ function VoiceAssistant({
       unavailable: "Asha unavailable",
       mic: mic === "denied" ? "Microphone blocked" : "Microphone needed",
       waiting: "Waiting for microphone",
-      idle: 'Listening for "Hey Asha"',
+      idle: voice.session?.on ? "Listening: say a command" : 'Listening for "Hey Asha"',
       awake: "Listening for command",
       recording: "Recording",
     };
@@ -474,7 +618,7 @@ function VoiceAssistant({
       good: mode === "idle" || mode === "awake" || mode === "recording",
       label: labels[mode],
     });
-  }, [mode, mic, onStatusChange]);
+  }, [mode, mic, onStatusChange, voice.session?.on]);
 
   const countdown = awakeSince ? Math.max(0, COMMAND_WINDOW_SECONDS - (now - awakeSince) / 1000) : 0;
   const recordingSeconds = voice.current?.started_at
@@ -506,8 +650,18 @@ function VoiceAssistant({
 
   const dismissSaved = () => setSavedClip(null);
 
+  // the listening session: the countdown runs from the moment the last state arrived; a recording pauses it
+  const session = voice.session;
+  const sessionLeft = session?.on && !session.paused ? Math.max(0, session.left - (now - stateAt) / 1000) : session?.on ? session.idle_total : 0;
+  const stopSession = () => { void fetch("/api/wake/session/stop", { method: "POST" }).catch(() => undefined); };
+  const showSession = Boolean(session?.on) && (mode === "idle" || mode === "awake" || mode === "recording");
+
   return (
     <>
+      {showSession && (
+        <ListeningPill paused={Boolean(session?.paused)} left={sessionLeft} total={session?.idle_total ?? 120} heard={heardFresh ? voice.heard ?? null : null} onStop={stopSession} />
+      )}
+
       {showOverlay && (
         <div className="va-stage">
         <section
@@ -566,7 +720,8 @@ function VoiceAssistant({
               </div>
               <p className="va-title">Recording saved</p>
               <p className="va-sub">{formatWhen(savedClip.started_at, savedClip.session_id)} · WAV on this device</p>
-              <audio controls preload="metadata" src={savedClip.audio_url} className="va-audio" />
+              <audio key={playKey} controls autoPlay={playKey > 0} preload="metadata" src={savedClip.audio_url} className="va-audio"
+                onPlay={() => setPlayback(true)} onPause={() => setPlayback(false)} onEnded={() => setPlayback(false)} />
               <div className="va-footer">
                 <a className="va-link" href={savedClip.audio_url} download={`${savedClip.session_id}.wav`}>
                   Download
@@ -580,6 +735,22 @@ function VoiceAssistant({
         </section>
         </div>
       )}
+
+      {confirmDelete && (
+        <div className="va-stage">
+          <section className="va-overlay va-awake" aria-live="assertive" aria-label="Delete this recording?">
+            <div className="va-head"><span className="va-dot" /><span className="va-kicker">Delete recording</span><span className="va-timer">{formatClock(confirmDelete.duration_s)}</span></div>
+            <p className="va-title">Delete this recording?</p>
+            <p className="va-sub">{formatWhen(confirmDelete.started_at, confirmDelete.session_id)} · Say “confirm” to delete it or “cancel” to keep it.</p>
+            <div className="va-footer">
+              <button type="button" className="va-btn va-btn-ghost" onClick={() => setConfirmDelete(null)}>Keep it</button>
+              <button type="button" className="va-btn" onClick={() => void deleteClip(confirmDelete)}>Delete</button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {notice && <div className="va-notice" role="status">{notice}</div>}
 
       {voice.dialog && (
         <div className="va-stage">
