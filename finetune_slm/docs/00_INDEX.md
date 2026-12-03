@@ -1,9 +1,10 @@
 # Module 3 fine-tuning: documentation index
 
-Eleven short reports, written to be read in order by someone new to the project. Each one ends with the questions an external reviewer is likely to ask about that part, with answers based only on what we did and measured.
+Twelve short reports, written to be read in order by someone new to the project. Each one ends with the questions an external reviewer is likely to ask about that part, with answers based only on what we did and measured.
 
 | # | File | Read it to learn |
 |---|---|---|
+| 00 | [00_BASE_MODEL_WEIGHT_FINALIZATION.md](00_BASE_MODEL_WEIGHT_FINALIZATION.md) | which Qwen3-0.6B revision we pinned, why and how we exported OpenVINO FP16, how we checked the weights, and which copy was the fine-tuning base |
 | 01 | [01_PROJECT_AND_MODULE3.md](01_PROJECT_AND_MODULE3.md) | what the project is, what Module 3 does, why a small model, what was wrong before, a glossary |
 | 02 | [02_DATASETS.md](02_DATASETS.md) | every dataset (round 1, natural round 2, round 3, the 20 scenarios), how each was made, the split, the weaknesses (template-driven dialogue, model-written labels) |
 | 03 | [03_MODELS_AND_EXPERIMENTS.md](03_MODELS_AND_EXPERIMENTS.md) | Qwen3-0.6B and 1.7B, all earlier experiments (EXP_001 to EXP_008, the 1.7B track), what was frozen, why we moved to fine-tuning |
@@ -24,6 +25,7 @@ Older working documents (kept as they are):
 ## Where to find an answer fast
 | Question | Go to |
 |---|---|
+| Which Qwen3-0.6B weights did we use, how were they converted, and which copy did we train? | 00 |
 | What is Module 3 and why a 0.6B model? | 01 sections 1 to 3 |
 | What did the model do wrong before fine-tuning? | 01 section 4, `MODULE3_FINETUNING_FOCUS.md` |
 | How was the data made, and is it template-driven? | 02 sections 2 and 3, 02 section 6 |

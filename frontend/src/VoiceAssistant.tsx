@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Mic, MicOff } from "lucide-react";
 import "./VoiceAssistant.css";
 import { looksLikeEcho } from "./speechEcho";
 import { thisTabIsActive, watchTabs } from "./voiceTabs";
@@ -7,12 +8,12 @@ import { beginSpeech, lastSpoken, micMuted, setPlayback, sinceSpeechEnded, speec
 /**
  * Hands-free voice control for the whole app.
  *
- *  - Always listening (when the workspace is up) — no panel, only a small status pill in the header.
+ *  - Listening only while the user has enabled the microphone — no panel, only a small status pill in the header.
  *  - "Hey Asha"            -> a Siri-style overlay opens and waits for a command.
  *  - "start recording"     -> recording starts immediately; the wave follows the microphone level.
  *  - "Hey Asha, stop recording" (or the Stop button) -> recording is saved and playable here.
  *
- * Audio is streamed to the local backend only. Nothing is uploaded from this component.
+ * Audio is streamed to the local backend only while the microphone toggle is on. Nothing is uploaded from this component.
  */
 
 export type VoiceStatus = { good: boolean; label: string };
@@ -74,7 +75,7 @@ type MeterUpdate = {
 
 type MicStatus = "requesting" | "ready" | "denied" | "unsupported" | "error";
 
-type Mode = "offline" | "loading" | "unavailable" | "mic" | "waiting" | "idle" | "awake" | "recording";
+type Mode = "muted" | "offline" | "loading" | "unavailable" | "mic" | "waiting" | "idle" | "awake" | "recording";
 
 /** While Asha talks (or a recording plays), the microphone is muted so she never hears herself: see speechMute.ts. */
 let preferred: SpeechSynthesisVoice | null = null;
@@ -306,7 +307,8 @@ function VoiceAssistant({
   onClipDeleted?: (sessionId: string) => void;
 }) {
   const [voice, setVoice] = useState<VoiceState>(INITIAL);
-  const [mic, setMic] = useState<MicStatus>("requesting");
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [mic, setMic] = useState<MicStatus>("unsupported");
   const [micError, setMicError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [awakeSince, setAwakeSince] = useState<number | null>(null);
@@ -318,6 +320,8 @@ function VoiceAssistant({
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const micEnabledRef = useRef(false);
   const wasRecording = useRef(false);
   const lastIntent = useRef<number | null>(null);
   const spokenFor = useRef<string | null>(null);
@@ -338,6 +342,7 @@ function VoiceAssistant({
   };
 
   useEffect(() => {
+    if (!micEnabled) return;
     let active = true;
     let reconnect = 0;
     let socket: WebSocket | null = null;
@@ -386,16 +391,18 @@ function VoiceAssistant({
       socket?.close();
       socketRef.current = null;
     };
-  }, []);
+  }, [micEnabled]);
 
   // ── Microphone: 16 kHz mono, 512-sample frames streamed to the backend ──
   useEffect(() => {
+    if (!micEnabled) return;
     let active = true;
     let stream: MediaStream | null = null;
     let context: AudioContext | null = null;
     let processor: ScriptProcessorNode | null = null;
     let source: MediaStreamAudioSourceNode | null = null;
     let mute: GainNode | null = null;
+    setMic("requesting");
 
     const capture = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -407,8 +414,10 @@ function VoiceAssistant({
         stream = await navigator.mediaDevices.getUserMedia({
           audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true },
         });
+        mediaStreamRef.current = stream;
         if (!active) {
           stream.getTracks().forEach((track) => track.stop());
+          mediaStreamRef.current = null;
           return;
         }
         try {
@@ -430,7 +439,7 @@ function VoiceAssistant({
         let outgoing = new Int16Array(0);
 
         processor.onaudioprocess = (event) => {
-          const input = micMuted() ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
+          const input = !micEnabledRef.current || micMuted() ? new Float32Array(event.inputBuffer.length) : event.inputBuffer.getChannelData(0);
           const merged = new Float32Array(pending.length + input.length);
           merged.set(pending);
           merged.set(input, pending.length);
@@ -455,7 +464,7 @@ function VoiceAssistant({
           let offset = 0;
           while (converted.length - offset >= FRAME_SAMPLES) {
             const connection = socketRef.current;
-            if (connection?.readyState === WebSocket.OPEN && thisTabIsActive(document.visibilityState === "visible")) {
+            if (micEnabledRef.current && connection?.readyState === WebSocket.OPEN && thisTabIsActive(document.visibilityState === "visible")) {
               connection.send(converted.slice(offset, offset + FRAME_SAMPLES).buffer);
             }
             offset += FRAME_SAMPLES;
@@ -479,6 +488,7 @@ function VoiceAssistant({
     void capture();
     return () => {
       active = false;
+      if (mediaStreamRef.current === stream) mediaStreamRef.current = null;
       if (processor) processor.onaudioprocess = null;
       source?.disconnect();
       processor?.disconnect();
@@ -486,7 +496,7 @@ function VoiceAssistant({
       stream?.getTracks().forEach((track) => track.stop());
       if (context && context.state !== "closed") void context.close();
     };
-  }, []);
+  }, [micEnabled]);
 
   useEffect(() => watchTabs(), []);                                   // tell other open tabs whether this one is in front
 
@@ -587,24 +597,27 @@ function VoiceAssistant({
 
   // ── Derived state ──
   const audioFlowing = voice.audio_connected;
-  const mode: Mode = !backendOnline
-    ? "offline"
-    : voice.loading
-      ? "loading"
-      : !voice.available
-        ? "unavailable"
-        : mic !== "ready"
-          ? "mic"
-          : !audioFlowing
-            ? "waiting"
-            : voice.state === "recording"
-              ? "recording"
-              : voice.state === "awake"
-                ? "awake"
-                : "idle";
+  const mode: Mode = !micEnabled
+    ? "muted"
+    : !backendOnline
+      ? "offline"
+      : voice.loading
+        ? "loading"
+        : !voice.available
+          ? "unavailable"
+          : mic !== "ready"
+            ? "mic"
+            : !audioFlowing
+              ? "waiting"
+              : voice.state === "recording"
+                ? "recording"
+                : voice.state === "awake"
+                  ? "awake"
+                  : "idle";
 
   useEffect(() => {
     const labels: Record<Mode, string> = {
+      muted: "Microphone off",
       offline: "Asha offline",
       loading: "Asha is getting ready",
       unavailable: "Asha unavailable",
@@ -648,13 +661,56 @@ function VoiceAssistant({
     }
   };
 
+  const turnMicrophoneOff = () => {
+    micEnabledRef.current = false;
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    const socket = socketRef.current;
+    socketRef.current = null;
+    socket?.close();
+    setMicEnabled(false);
+
+    setBusy(true);
+    setActionError(null);
+    void (async () => {
+      let failed = false;
+      try {
+        const response = await fetch("/api/wake/recording/stop", { method: "POST" });
+        if (response.status !== 409) {
+          if (!response.ok) throw new Error("The active recording could not be saved.");
+          setVoice((await response.json()) as VoiceState);
+        }
+      } catch {
+        failed = true;
+      }
+      try {
+        const response = await fetch("/api/wake/session/stop", { method: "POST" });
+        if (!response.ok) throw new Error("The listening session could not be stopped.");
+        setVoice((await response.json()) as VoiceState);
+      } catch {
+        failed = true;
+      }
+      setBusy(false);
+      if (failed) setNotice("The microphone is off, but Asha could not finish stopping the active recording or listening session.");
+    })();
+  };
+
+  const toggleMicrophone = () => {
+    if (micEnabled) {
+      turnMicrophoneOff();
+      return;
+    }
+    if (busy) return;
+    micEnabledRef.current = true;
+    setMicEnabled(true);
+  };
+
   const dismissSaved = () => setSavedClip(null);
 
   // the listening session: the countdown runs from the moment the last state arrived; a recording pauses it
   const session = voice.session;
   const sessionLeft = session?.on && !session.paused ? Math.max(0, session.left - (now - stateAt) / 1000) : session?.on ? session.idle_total : 0;
   const stopSession = () => { void fetch("/api/wake/session/stop", { method: "POST" }).catch(() => undefined); };
-  const showSession = Boolean(session?.on) && (mode === "idle" || mode === "awake" || mode === "recording");
+  const showSession = micEnabled && Boolean(session?.on) && (mode === "idle" || mode === "awake" || mode === "recording");
 
   return (
     <>
@@ -791,11 +847,17 @@ function VoiceAssistant({
         </div>
       )}
 
-      {voice.recordings.length > 0 && !drawerOpen && (
-        <button type="button" className="va-recordings-pill" onClick={() => setDrawerOpen(true)}>
-          Recordings <span>{voice.recordings.length}</span>
-        </button>
-      )}
+      <button
+        type="button"
+        className={`va-mic-toggle${micEnabled ? " va-mic-toggle-on" : " va-mic-toggle-off"}`}
+        onClick={toggleMicrophone}
+        disabled={(!backendOnline && !micEnabled) || (busy && !micEnabled)}
+        aria-label={micEnabled ? "Turn microphone off" : "Turn microphone on"}
+        aria-pressed={micEnabled}
+        title={micEnabled ? "Microphone on — click to mute Asha" : "Microphone off — click to let Asha listen"}
+      >
+        {micEnabled ? <Mic size={22} aria-hidden="true" /> : <MicOff size={22} aria-hidden="true" />}
+      </button>
 
       {drawerOpen && (
         <div className="va-drawer-scrim" onClick={() => setDrawerOpen(false)}>
